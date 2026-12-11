@@ -5,6 +5,11 @@ interface MenuModalProps {
   volumes: VolumeInfo[];
   homeDir: string;
   onNavigate: (path: string) => void;
+  onRefreshActive?: () => void;
+  onRefreshBoth?: () => void;
+  onNewTab?: () => void;
+  onOpenSourceLeft?: () => void;
+  onOpenSourceRight?: () => void;
   onDuplicate: () => void;
   onPackArchive: () => void;
   onSelectAll: () => void;
@@ -12,6 +17,7 @@ interface MenuModalProps {
   onClearSelect: () => void;
   onOpenSiteManager: () => void;
   onOpenTheme: () => void;
+  onOpenShortcuts?: () => void;
   onClose: () => void;
 }
 
@@ -19,6 +25,11 @@ export const MenuModal: React.FC<MenuModalProps> = ({
   volumes,
   homeDir,
   onNavigate,
+  onRefreshActive,
+  onRefreshBoth,
+  onNewTab,
+  onOpenSourceLeft,
+  onOpenSourceRight,
   onDuplicate,
   onPackArchive,
   onSelectAll,
@@ -26,6 +37,7 @@ export const MenuModal: React.FC<MenuModalProps> = ({
   onClearSelect,
   onOpenSiteManager,
   onOpenTheme,
+  onOpenShortcuts,
   onClose,
 }) => {
   const commonFolders = [
@@ -64,20 +76,25 @@ export const MenuModal: React.FC<MenuModalProps> = ({
               ))}
 
               <div className="border-t border-nc-cyan/30 my-1 pt-1 text-nc-brightcyan font-bold">
-                Mounted Drives:
+                Mounted Drives &amp; Cloud (Google Drive):
               </div>
-              {volumes.map((v) => (
-                <button
-                  key={v.mount_point}
-                  onClick={() => {
-                    onNavigate(v.mount_point);
-                    onClose();
-                  }}
-                  className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-white block truncate"
-                >
-                  {v.is_removable ? '⏏' : '💾'} {v.name}
-                </button>
-              ))}
+              {volumes.map((v) => {
+                const isCloud =
+                  v.mount_point.includes('/Library/CloudStorage/') ||
+                  v.mount_point.includes('/Mobile Documents/com~apple~CloudDocs');
+                return (
+                  <button
+                    key={v.mount_point}
+                    onClick={() => {
+                      onNavigate(v.mount_point);
+                      onClose();
+                    }}
+                    className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-white block truncate"
+                  >
+                    {isCloud ? '☁️' : v.is_removable ? '⏏' : '💾'} {v.name}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -87,12 +104,74 @@ export const MenuModal: React.FC<MenuModalProps> = ({
               OPERATIONS
             </div>
             <div className="space-y-1">
+              {onRefreshActive && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onRefreshActive();
+                  }}
+                  className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-brightcyan block font-bold"
+                >
+                  ↻ Refresh Pannello Attivo (⌘R)
+                </button>
+              )}
+
+              {onRefreshBoth && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onRefreshBoth();
+                  }}
+                  className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-brightcyan block"
+                >
+                  ↻ Refresh Entrambi i Pannelli (⌘⇧R)
+                </button>
+              )}
+
+              {onNewTab && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onNewTab();
+                  }}
+                  className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-white block font-bold"
+                >
+                  📑 Nuovo Tab Pannello Attivo (⌘T)
+                </button>
+              )}
+
+              {onOpenSourceLeft && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onOpenSourceLeft();
+                  }}
+                  className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-yellow block"
+                >
+                  ◀ Sorgente Tab Sinistro (⌥F1)
+                </button>
+              )}
+
+              {onOpenSourceRight && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onOpenSourceRight();
+                  }}
+                  className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-yellow block"
+                >
+                  ▶ Sorgente Tab Destro (⌥F2)
+                </button>
+              )}
+
+              <div className="border-t border-nc-cyan/30 my-1"></div>
+
               <button
                 onClick={() => {
                   onClose();
                   onDuplicate();
                 }}
-                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-1 text-nc-yellow block font-bold"
+                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-yellow block font-bold"
               >
                 📋 Duplicate File / Folder (Cmd+D)
               </button>
@@ -102,7 +181,7 @@ export const MenuModal: React.FC<MenuModalProps> = ({
                   onPackArchive();
                   onClose();
                 }}
-                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-1 text-nc-brightcyan block font-bold"
+                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-brightcyan block font-bold"
               >
                 📦 Pack to Archive (.zip / .tar.gz)
               </button>
@@ -112,22 +191,34 @@ export const MenuModal: React.FC<MenuModalProps> = ({
                   onOpenSiteManager();
                   onClose();
                 }}
-                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-1 text-nc-white block font-bold"
+                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-white block font-bold"
               >
                 🌐 SFTP / FTP Connect (F9)
               </button>
+
+              {onOpenShortcuts && (
+                <button
+                  onClick={() => {
+                    onOpenShortcuts();
+                    onClose();
+                  }}
+                  className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-yellow block font-bold"
+                >
+                  ⌨️ Impostazioni Shortcut (⌘,)
+                </button>
+              )}
 
               <button
                 onClick={() => {
                   onOpenTheme();
                   onClose();
                 }}
-                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-1 text-nc-yellow block font-bold"
+                className="w-full text-left hover:bg-nc-cyan hover:text-nc-black px-1.5 py-0.5 text-nc-yellow block font-bold"
               >
-                🎨 Color &amp; Theme Editor (Cmd+,)
+                🎨 Color &amp; Theme Editor (⌘,)
               </button>
 
-              <div className="border-t border-nc-cyan/30 my-2"></div>
+              <div className="border-t border-nc-cyan/30 my-1"></div>
 
               <button
                 onClick={() => {

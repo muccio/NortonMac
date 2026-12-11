@@ -26,8 +26,65 @@ pub fn parse_archive_url(url: &str) -> Option<(PathBuf, String)> {
 }
 
 pub fn format_archive_url(archive_path: &Path, subpath: &str) -> String {
-    let clean_sub = subpath.trim_matches('/');
+    let clean_sub = normalize_archive_entry_path(subpath);
     format!("archive://{}#{}", archive_path.to_string_lossy(), clean_sub)
+}
+
+pub fn normalize_archive_entry_path(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while s.starts_with("./") {
+        s = s[2..].to_string();
+    }
+    s.trim_matches('/').to_string()
+}
+
+fn sanitize_relative_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if let std::path::Component::Normal(c) = comp {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn compute_extraction_rel_path(name: &str, clean_filter: &str, dir_prefix: &str) -> Option<PathBuf> {
+    if clean_filter.is_empty() {
+        let rel = sanitize_relative_path(Path::new(name));
+        if rel.as_os_str().is_empty() {
+            None
+        } else {
+            Some(rel)
+        }
+    } else if name == clean_filter {
+        let base_name = Path::new(clean_filter)
+            .file_name()
+            .unwrap_or_else(|| Path::new(clean_filter).as_os_str());
+        let rel = sanitize_relative_path(Path::new(base_name));
+        if rel.as_os_str().is_empty() {
+            None
+        } else {
+            Some(rel)
+        }
+    } else if name.starts_with(dir_prefix) {
+        let base_name = Path::new(clean_filter)
+            .file_name()
+            .unwrap_or_else(|| Path::new(clean_filter).as_os_str());
+        let suffix = name[dir_prefix.len()..].trim_matches('/');
+        let raw_rel = if suffix.is_empty() {
+            PathBuf::from(base_name)
+        } else {
+            Path::new(base_name).join(suffix)
+        };
+        let rel = sanitize_relative_path(&raw_rel);
+        if rel.as_os_str().is_empty() {
+            None
+        } else {
+            Some(rel)
+        }
+    } else {
+        None
+    }
 }
 
 pub fn list_archive(archive_path: &Path, subpath: &str) -> Result<DirectoryListing, String> {
@@ -37,7 +94,8 @@ pub fn list_archive(archive_path: &Path, subpath: &str) -> Result<DirectoryListi
 
     let file_name = archive_path.file_name().and_then(|n| n.to_str()).unwrap_or("archive").to_string();
     let lower_name = file_name.to_lowercase();
-    let clean_sub = subpath.trim_matches('/');
+    let clean_sub_string = normalize_archive_entry_path(subpath);
+    let clean_sub = clean_sub_string.as_str();
 
     let mut entries: Vec<FileEntry> = Vec::new();
 
@@ -94,8 +152,10 @@ pub fn list_archive(archive_path: &Path, subpath: &str) -> Result<DirectoryListi
                 Err(_) => continue,
             };
 
-            let full_name = zip_file.name().to_string();
-            let trimmed = full_name.trim_matches('/');
+            let raw_name = zip_file.name().to_string();
+            let is_explicit_dir = zip_file.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+            let trimmed_str = normalize_archive_entry_path(&raw_name);
+            let trimmed = trimmed_str.as_str();
 
             if !current_prefix.is_empty() && !trimmed.starts_with(&current_prefix) {
                 continue;
@@ -114,7 +174,7 @@ pub fn list_archive(archive_path: &Path, subpath: &str) -> Result<DirectoryListi
             let segments: Vec<&str> = rel_to_current.split('/').collect();
             let first_segment = segments[0];
 
-            if segments.len() > 1 || zip_file.is_dir() {
+            if segments.len() > 1 || is_explicit_dir {
                 // Directory in this view
                 if seen_dirs.insert(first_segment.to_string()) {
                     let dir_sub = if current_prefix.is_empty() {
@@ -197,7 +257,8 @@ pub fn list_archive(archive_path: &Path, subpath: &str) -> Result<DirectoryListi
             };
 
             let path_str = path_buf.to_string_lossy().to_string();
-            let trimmed = path_str.trim_matches('/');
+            let trimmed_str = normalize_archive_entry_path(&path_str);
+            let trimmed = trimmed_str.as_str();
 
             if !current_prefix.is_empty() && !trimmed.starts_with(&current_prefix) {
                 continue;
@@ -305,14 +366,14 @@ pub fn list_archive(archive_path: &Path, subpath: &str) -> Result<DirectoryListi
 
 pub fn extract_archive_file_to_bytes(archive_path: &Path, internal_file: &str) -> Result<Vec<u8>, String> {
     let lower_name = archive_path.to_string_lossy().to_lowercase();
-    let clean_internal = internal_file.trim_matches('/');
+    let clean_internal = normalize_archive_entry_path(internal_file);
 
     if lower_name.ends_with(".zip") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
         for i in 0..zip.len() {
             let mut zf = zip.by_index(i).map_err(|e| e.to_string())?;
-            if zf.name().trim_matches('/') == clean_internal {
+            if normalize_archive_entry_path(zf.name()) == clean_internal {
                 let mut buf = Vec::new();
                 zf.read_to_end(&mut buf).map_err(|e| e.to_string())?;
                 return Ok(buf);
@@ -333,7 +394,7 @@ pub fn extract_archive_file_to_bytes(archive_path: &Path, internal_file: &str) -
         for entry in archive.entries().map_err(|e| e.to_string())? {
             let mut entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path().map_err(|e| e.to_string())?;
-            if path.to_string_lossy().trim_matches('/') == clean_internal {
+            if normalize_archive_entry_path(&path.to_string_lossy()) == clean_internal {
                 let mut buf = Vec::new();
                 entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
                 return Ok(buf);
@@ -350,8 +411,29 @@ pub fn extract_selected_from_archive(
     subpath_filter: &str,
     dest_dir: &Path,
 ) -> Result<(), String> {
+    extract_selected_from_archive_with_progress(archive_path, subpath_filter, dest_dir, &mut |_, _, _| {})
+}
+
+pub fn extract_selected_from_archive_with_progress<F>(
+    archive_path: &Path,
+    subpath_filter: &str,
+    dest_dir: &Path,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, bool),
+{
     let lower_name = archive_path.to_string_lossy().to_lowercase();
-    let clean_filter = subpath_filter.trim_matches('/');
+    let clean_filter = normalize_archive_entry_path(subpath_filter);
+    let dir_prefix = if clean_filter.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", clean_filter)
+    };
+
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut matched_any = false;
 
     if lower_name.ends_with(".zip") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
@@ -359,31 +441,48 @@ pub fn extract_selected_from_archive(
 
         for i in 0..zip.len() {
             let mut zf = zip.by_index(i).map_err(|e| e.to_string())?;
-            let name = zf.name().trim_matches('/').to_string();
+            let raw_name = zf.name().to_string();
+            let is_dir = zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+            let name = normalize_archive_entry_path(&raw_name);
+            if name.is_empty() {
+                continue;
+            }
 
-            if name == clean_filter || name.starts_with(&format!("{}/", clean_filter)) {
-                // Calculate relative path inside extraction
-                let rel_path = if name == clean_filter {
-                    let file_name = Path::new(&name).file_name().unwrap_or(Path::new(&name).as_os_str());
-                    PathBuf::from(file_name)
-                } else {
-                    PathBuf::from(name[clean_filter.len()..].trim_matches('/'))
-                };
+            if let Some(rel_path) = compute_extraction_rel_path(&name, &clean_filter, &dir_prefix) {
+                matched_any = true;
+                let target = dest_dir.join(&rel_path);
 
-                let target = dest_dir.join(rel_path);
-
-                if zf.is_dir() {
+                if is_dir {
                     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                 } else {
                     if let Some(parent) = target.parent() {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
+                    let display_name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&name)
+                        .to_string();
                     let mut outfile = File::create(&target).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut zf, &mut outfile).map_err(|e| e.to_string())?;
+                    loop {
+                        let n = zf.read(&mut buf).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                        outfile.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                        on_progress(&display_name, n as u64, false);
+                    }
+                    #[cfg(unix)]
+                    if let Some(mode) = zf.unix_mode() {
+                        use std::os::unix::fs::PermissionsExt;
+                        if mode & 0o777 != 0 {
+                            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o777));
+                        }
+                    }
+                    on_progress(&display_name, 0, true);
                 }
             }
         }
-        Ok(())
     } else if lower_name.ends_with(".tar") || lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") || lower_name.ends_with(".tar.bz2") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         let reader: Box<dyn Read> = if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
@@ -398,31 +497,63 @@ pub fn extract_selected_from_archive(
         for entry in archive.entries().map_err(|e| e.to_string())? {
             let mut entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path().map_err(|e| e.to_string())?;
-            let name = path.to_string_lossy().trim_matches('/').to_string();
+            let raw_name = path.to_string_lossy().to_string();
+            let entry_type = entry.header().entry_type();
+            let is_dir = entry_type.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+            let name = normalize_archive_entry_path(&raw_name);
+            if name.is_empty() {
+                continue;
+            }
 
-            if name == clean_filter || name.starts_with(&format!("{}/", clean_filter)) {
-                let rel_path = if name == clean_filter {
-                    let file_name = Path::new(&name).file_name().unwrap_or(Path::new(&name).as_os_str());
-                    PathBuf::from(file_name)
-                } else {
-                    PathBuf::from(name[clean_filter.len()..].trim_matches('/'))
-                };
-                let target = dest_dir.join(rel_path);
+            if let Some(rel_path) = compute_extraction_rel_path(&name, &clean_filter, &dir_prefix) {
+                matched_any = true;
+                let target = dest_dir.join(&rel_path);
 
-                if entry.header().entry_type().is_dir() {
+                if is_dir {
                     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-                } else {
+                } else if entry_type.is_file() || entry_type.is_contiguous() {
                     if let Some(parent) = target.parent() {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
-                    entry.unpack(&target).map_err(|e| e.to_string())?;
+                    let display_name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&name)
+                        .to_string();
+                    let mode = entry.header().mode().ok();
+                    let mut outfile = File::create(&target).map_err(|e| e.to_string())?;
+                    loop {
+                        let n = entry.read(&mut buf).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                        outfile.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                        on_progress(&display_name, n as u64, false);
+                    }
+                    #[cfg(unix)]
+                    if let Some(m) = mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        if m & 0o777 != 0 {
+                            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(m & 0o777));
+                        }
+                    }
+                    on_progress(&display_name, 0, true);
                 }
             }
         }
-        Ok(())
     } else {
-        Err("Unsupported archive format".to_string())
+        return Err("Unsupported archive format".to_string());
     }
+
+    if !matched_any && !clean_filter.is_empty() {
+        return Err(format!(
+            "Elemento '{}' non trovato nell'archivio '{}'",
+            clean_filter,
+            archive_path.display()
+        ));
+    }
+
+    Ok(())
 }
 
 pub fn create_zip_archive(sources: &[PathBuf], output_file: &Path) -> Result<(), String> {
@@ -489,30 +620,36 @@ pub fn create_targz_archive(sources: &[PathBuf], output_file: &Path) -> Result<(
     Ok(())
 }
 
-pub fn calculate_archive_subpath_size(archive_path: &Path, subpath: &str) -> Result<u64, String> {
+pub fn count_archive_subpath_files_and_bytes(
+    archive_path: &Path,
+    subpath: &str,
+) -> Result<(usize, u64), String> {
     let file_name = archive_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let clean_sub = subpath.trim_matches('/');
+    let clean_sub = normalize_archive_entry_path(subpath);
     let dir_prefix = if clean_sub.is_empty() {
         String::new()
     } else {
         format!("{}/", clean_sub)
     };
 
+    let mut files = 0usize;
     let mut total: u64 = 0;
     if file_name.ends_with(".zip") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
         for i in 0..zip.len() {
             if let Ok(zf) = zip.by_index(i) {
-                if zf.is_dir() {
+                let raw_name = zf.name().to_string();
+                if zf.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
                     continue;
                 }
-                let name = zf.name().trim_matches('/');
+                let name = normalize_archive_entry_path(&raw_name);
                 if clean_sub.is_empty() || name == clean_sub || name.starts_with(&dir_prefix) {
+                    files += 1;
                     total += zf.size();
                 }
             }
@@ -533,9 +670,9 @@ pub fn calculate_archive_subpath_size(archive_path: &Path, subpath: &str) -> Res
                     continue;
                 }
                 if let Ok(p) = entry.path() {
-                    let p_str = p.to_string_lossy();
-                    let name = p_str.trim_matches('/');
+                    let name = normalize_archive_entry_path(&p.to_string_lossy());
                     if clean_sub.is_empty() || name == clean_sub || name.starts_with(&dir_prefix) {
+                        files += 1;
                         total += entry.header().size().unwrap_or(0);
                     }
                 }
@@ -543,5 +680,69 @@ pub fn calculate_archive_subpath_size(archive_path: &Path, subpath: &str) -> Res
         }
     }
 
+    Ok((files, total))
+}
+
+pub fn calculate_archive_subpath_size(archive_path: &Path, subpath: &str) -> Result<u64, String> {
+    let (_, total) = count_archive_subpath_files_and_bytes(archive_path, subpath)?;
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_file_and_subdirectory_from_zip() {
+        let temp_base = std::env::temp_dir().join(format!(
+            "nortonmac_zip_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_base);
+        std::fs::create_dir_all(&temp_base).unwrap();
+
+        let src_dir = temp_base.join("src_tree");
+        let sub_a = src_dir.join("docs").join("guides");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::write(src_dir.join("root.txt"), b"root content").unwrap();
+        std::fs::write(src_dir.join("docs").join("intro.md"), b"intro markdown").unwrap();
+        std::fs::write(sub_a.join("install.txt"), b"install steps").unwrap();
+
+        let zip_path = temp_base.join("sample.zip");
+        create_zip_archive(
+            &[src_dir.join("root.txt"), src_dir.join("docs")],
+            &zip_path,
+        )
+        .unwrap();
+
+        // 1. Extract single file inside subdirectory ("docs/intro.md")
+        let out_single = temp_base.join("out_single");
+        extract_selected_from_archive(&zip_path, "docs/intro.md", &out_single).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out_single.join("intro.md")).unwrap(),
+            "intro markdown"
+        );
+
+        // 2. Extract entire top-level subdirectory ("docs") preserving "docs/..." structure
+        let out_dir = temp_base.join("out_dir");
+        extract_selected_from_archive(&zip_path, "docs", &out_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("docs").join("intro.md")).unwrap(),
+            "intro markdown"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("docs").join("guides").join("install.txt")).unwrap(),
+            "install steps"
+        );
+
+        // 3. Extract nested subdirectory ("docs/guides") preserving "guides/..." structure
+        let out_nested = temp_base.join("out_nested");
+        extract_selected_from_archive(&zip_path, "docs/guides", &out_nested).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out_nested.join("guides").join("install.txt")).unwrap(),
+            "install steps"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
 }

@@ -1,10 +1,13 @@
 import React from 'react';
+import { DEFAULT_SHORTCUTS, ShortcutMap, formatShortcutForDisplay } from '../../shortcuts';
 
 interface HelpModalProps {
+  shortcuts?: ShortcutMap;
   onClose: () => void;
 }
 
-export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
+export const HelpModal: React.FC<HelpModalProps> = ({ shortcuts = DEFAULT_SHORTCUTS, onClose }) => {
+  const k = (id: keyof ShortcutMap) => formatShortcutForDisplay(shortcuts[id] || DEFAULT_SHORTCUTS[id]);
   return (
     <div className="fixed inset-0 bg-nc-black/80 flex items-center justify-center p-4 z-50 font-mono select-none">
       <div className="bg-nc-blue border-4 border-nc-cyan text-nc-white max-w-2xl w-full shadow-2xl p-4">
@@ -16,20 +19,26 @@ export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
         <div className="space-y-3 text-xs max-h-[70vh] overflow-y-auto pr-2">
           <div>
             <h3 className="text-nc-yellow font-bold border-b border-nc-cyan/50 pb-0.5">
-              1. PANE NAVIGATION &amp; SELECTION
+              1. PANE NAVIGATION, TABS &amp; REFRESH
             </h3>
             <ul className="mt-1 space-y-1 text-nc-white">
-              <li><span className="text-nc-brightcyan font-bold">Tab</span> : Switch focus between Left and Right panel</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('switchPane')}</span> : Switch focus between Left and Right panel</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('sourceLeft')} / {k('sourceRight')}</span> : Seleziona sorgente (Dischi / FTP / Cartelle) per Tab Sinistro / Destro</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('refreshActive')} / {k('refreshBoth')}</span> : Aggiorna (Refresh) pannello attivo o entrambi</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('newTab')} / {k('closeTab')}</span> : Apri nuovo Tab (+) / Chiudi Tab attivo (×)</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('nextTab')} / {k('prevTab')}</span> : Passa al Tab successivo o precedente nel pannello</li>
               <li><span className="text-nc-brightcyan font-bold">↑ / ↓</span> : Navigate file list up and down</li>
+              <li><span className="text-nc-brightcyan font-bold">Shift + ↑ / ↓</span> : Mark / unmark items &amp; calculate directory recursive size</li>
+              <li><span className="text-nc-brightcyan font-bold">Space</span> : Toggle Finder Quick Look Preview on opposite panel</li>
+              <li><span className="text-nc-brightcyan font-bold">Mouse Hover / Tasto Destro</span> : Anteprima Finder sul pannello opposto / Menu contestuale nativo macOS + Estensioni</li>
               <li><span className="text-nc-brightcyan font-bold">A-Z / 0-9 (Digita)</span> : Quick-jump to item starting with typed letters</li>
               <li><span className="text-nc-brightcyan font-bold">Enter</span> : Open directory, enter Virtual Archive (.zip/.tar.gz), or execute</li>
               <li><span className="text-nc-brightcyan font-bold">Backspace / ..</span> : Move up to parent directory (positions cursor on the exited folder)</li>
-              <li><span className="text-nc-brightcyan font-bold">Space / Insert</span> : Mark / unmark item &amp; calculate directory recursive size</li>
-              <li><span className="text-nc-brightcyan font-bold">Numpad * (o Cmd+A)</span> : Select all items in active panel (press * again to deselect)</li>
-              <li><span className="text-nc-brightcyan font-bold">Cmd + D / Shift + F5</span> : Duplicate file or folder in place (Local &amp; FTP/FTPS/SFTP)</li>
+              <li><span className="text-nc-brightcyan font-bold">Numpad * / {k('selectAll')}</span> : Select all items in active panel</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('duplicate')} / Shift + F5</span> : Duplicate file or folder in place (Local &amp; FTP/FTPS/SFTP)</li>
               <li><span className="text-nc-brightcyan font-bold">Click Colonne</span> : Sort panel by Name, Ext, Size, Date Time, or Perms (▲ / ▼)</li>
-              <li><span className="text-nc-brightcyan font-bold">Cmd + .</span> : Toggle macOS Unix dotfiles and hidden files</li>
-              <li><span className="text-nc-brightcyan font-bold">Cmd + ,</span> : Open GUI, Cursor &amp; Selection Color Editor</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('toggleHidden')}</span> : Toggle macOS Unix dotfiles and hidden files</li>
+              <li><span className="text-nc-brightcyan font-bold">{k('openSettings')}</span> : Open Settings (Assegnazione Shortcut &amp; Editor Colori GUI)</li>
             </ul>
           </div>
 

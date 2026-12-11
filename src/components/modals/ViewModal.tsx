@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { FilePreview } from '../../types';
 import { api } from '../../api';
 
@@ -66,17 +66,31 @@ const formatTime = (seconds: number): string => {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 };
 
+const formatHumanSize = (bytes: number): string => {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes.toLocaleString()} B`;
+};
+
 export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose }) => {
+  const [activePreview, setActivePreview] = useState<FilePreview | null>(preview);
+  const [chunkLoading, setChunkLoading] = useState<boolean>(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setActivePreview(preview);
+  }, [preview]);
+
   const extension = useMemo(() => {
-    if (!preview?.filename) return '';
-    return preview.filename.split('.').pop()?.toLowerCase() || '';
-  }, [preview?.filename]);
+    if (!activePreview?.filename) return '';
+    return activePreview.filename.split('.').pop()?.toLowerCase() || '';
+  }, [activePreview?.filename]);
 
   const detectedLanguage = useMemo(() => {
     return EXTENSION_LANG_MAP[extension] || '';
   }, [extension]);
 
-  // Determine initial view mode
   const initialMode = useMemo<ViewMode>(() => {
     if (preview?.media_type === 'image') return 'image';
     if (preview?.media_type === 'audio') return 'audio';
@@ -100,14 +114,14 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
-  const [audioVolume, setAudioVolume] = useState<number>(0.8);
+  const [audioVolume, setAudioVolume] = useState<number>(0.85);
   const [audioBars, setAudioBars] = useState<number[]>(new Array(16).fill(1));
 
   // Video info
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [videoResolution, setVideoResolution] = useState<string>('');
 
-  // Sync mode when preview changes
+  // Reset state when opening a different file
   useEffect(() => {
     setMode(initialMode);
     if (detectedLanguage) {
@@ -118,12 +132,16 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(0);
-  }, [initialMode, detectedLanguage]);
+  }, [preview?.path, initialMode, detectedLanguage]);
 
-  // Prepare Blob URL for multimedia or PDF
+  // Prepare fallback Blob URL ONLY when stream_url is unavailable (e.g. virtual archive / FTP)
   useEffect(() => {
-    const base64Data = preview?.media_data_base64 || preview?.pdf_data_base64;
-    const mime = preview?.mime_type || (preview?.is_pdf ? 'application/pdf' : '');
+    if (activePreview?.stream_url) {
+      setMediaBlobUrl(null);
+      return;
+    }
+    const base64Data = activePreview?.media_data_base64 || activePreview?.pdf_data_base64;
+    const mime = activePreview?.mime_type || (activePreview?.is_pdf ? 'application/pdf' : '');
 
     if (base64Data && mime) {
       try {
@@ -148,7 +166,29 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
     } else {
       setMediaBlobUrl(null);
     }
-  }, [preview?.media_data_base64, preview?.pdf_data_base64, preview?.mime_type, preview?.is_pdf]);
+  }, [
+    activePreview?.stream_url,
+    activePreview?.media_data_base64,
+    activePreview?.pdf_data_base64,
+    activePreview?.mime_type,
+    activePreview?.is_pdf,
+  ]);
+
+  const effectiveMediaUrl = activePreview?.stream_url || mediaBlobUrl;
+
+  // Auto-play audio immediately when F3 opens an audio file
+  useEffect(() => {
+    if (mode !== 'audio' || !effectiveMediaUrl || loading) return;
+    const el = audioRef.current;
+    if (!el) return;
+    el.volume = audioVolume;
+    const playPromise = el.play();
+    if (playPromise !== undefined) {
+      playPromise
+        .then(() => setIsPlaying(true))
+        .catch((err) => console.warn('Audio autoplay prevented:', err));
+    }
+  }, [mode, effectiveMediaUrl, loading]);
 
   // Simulated retro equalizer bars when playing audio
   useEffect(() => {
@@ -157,78 +197,141 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
       return;
     }
     const interval = setInterval(() => {
-      setAudioBars(
-        Array.from({ length: 16 }, () => Math.floor(Math.random() * 8) + 1)
-      );
+      setAudioBars(Array.from({ length: 16 }, () => Math.floor(Math.random() * 8) + 1));
     }, 120);
     return () => clearInterval(interval);
   }, [isPlaying]);
 
-  // Handle Tab key to cycle through available modes
+  // Load arbitrary chunk offset for large files (O(1) RAM)
+  const loadChunkAtOffset = useCallback(
+    async (targetOffset: number, forceHex?: boolean) => {
+      if (!activePreview || chunkLoading) return;
+      const useHex = forceHex !== undefined ? forceHex : mode === 'hex';
+      const stepSize = useHex ? 64 * 1024 : 256 * 1024;
+      const clamped = Math.max(
+        0,
+        Math.min(targetOffset, Math.max(0, activePreview.size - 1))
+      );
+      setChunkLoading(true);
+      try {
+        const next = await api.readFilePreview(activePreview.path, useHex, clamped, stepSize);
+        setActivePreview(next);
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = 0;
+        }
+      } catch (err) {
+        console.error('Chunk read error:', err);
+      } finally {
+        setChunkLoading(false);
+      }
+    },
+    [activePreview, chunkLoading, mode]
+  );
+
+  const switchMode = useCallback(
+    (nextMode: ViewMode) => {
+      setMode(nextMode);
+      if (
+        activePreview &&
+        nextMode === 'hex' &&
+        activePreview.hex_lines.length === 0 &&
+        activePreview.size > 0
+      ) {
+        loadChunkAtOffset(activePreview.offset, true);
+      } else if (
+        activePreview &&
+        (nextMode === 'text' || nextMode === 'syntax') &&
+        activePreview.text_content === undefined &&
+        !activePreview.is_binary
+      ) {
+        loadChunkAtOffset(activePreview.offset, false);
+      }
+    },
+    [activePreview, loadChunkAtOffset]
+  );
+
+  const handleTogglePlayAudio = useCallback(() => {
+    if (!audioRef.current) return;
+    if (!audioRef.current.paused) {
+      audioRef.current.pause();
+      setIsPlaying(false);
+    } else {
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(console.error);
+    }
+  }, []);
+
+  // Keyboard controls inside F3 Viewer (Tab cycles modes, Space pauses/plays audio, PgUp/PgDn chunks)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === ' ' && mode === 'audio') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleTogglePlayAudio();
+        return;
+      }
       if (e.key === 'Tab') {
         e.preventDefault();
-        setMode((prev) => {
-          if (preview?.media_type === 'image') {
-            if (prev === 'image') return preview.text_content ? 'text' : 'hex';
-            if (prev === 'text') return 'hex';
-            return 'image';
-          }
-          if (preview?.media_type === 'audio') {
-            return prev === 'audio' ? 'hex' : 'audio';
-          }
-          if (preview?.media_type === 'video') {
-            return prev === 'video' ? 'hex' : 'video';
-          }
-          if (preview?.is_pdf) {
-            if (prev === 'pdf') return 'hex';
-            return 'pdf';
-          }
-          if (prev === 'syntax') return 'text';
-          if (prev === 'text') return 'hex';
-          return detectedLanguage ? 'syntax' : 'text';
-        });
+        if (!activePreview) return;
+        let next: ViewMode = 'text';
+        if (activePreview.media_type === 'image') {
+          if (mode === 'image') next = activePreview.text_content ? 'text' : 'hex';
+          else if (mode === 'text') next = 'hex';
+          else next = 'image';
+        } else if (activePreview.media_type === 'audio') {
+          next = mode === 'audio' ? 'hex' : 'audio';
+        } else if (activePreview.media_type === 'video') {
+          next = mode === 'video' ? 'hex' : 'video';
+        } else if (activePreview.is_pdf) {
+          next = mode === 'pdf' ? 'hex' : 'pdf';
+        } else if (mode === 'syntax') {
+          next = 'text';
+        } else if (mode === 'text') {
+          next = 'hex';
+        } else {
+          next = detectedLanguage && !activePreview.is_binary ? 'syntax' : 'text';
+        }
+        switchMode(next);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [preview, detectedLanguage]);
+  }, [activePreview, detectedLanguage, mode, switchMode, handleTogglePlayAudio]);
 
-  // Syntax highlighted HTML
+  const lines = useMemo(() => {
+    return (activePreview?.text_content || '').split('\n');
+  }, [activePreview?.text_content]);
+
+  // Guard Prism against ultra-long minified single lines so huge bundles never stall the UI
+  const hasMinifiedLongLine = useMemo(() => {
+    return lines.some((l) => l.length > 8000);
+  }, [lines]);
+
   const highlightedCodeHtml = useMemo(() => {
-    if (!preview?.text_content) return '';
+    if (!activePreview?.text_content || mode !== 'syntax') return '';
+    if (hasMinifiedLongLine) {
+      return activePreview.text_content
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
     const lang = selectedLanguage || 'clike';
     const grammar = Prism.languages[lang] || Prism.languages.clike;
     try {
-      return Prism.highlight(preview.text_content, grammar, lang);
+      return Prism.highlight(activePreview.text_content, grammar, lang);
     } catch {
-      return preview.text_content;
+      return activePreview.text_content;
     }
-  }, [preview?.text_content, selectedLanguage]);
-
-  // Lines for line numbering
-  const lines = useMemo(() => {
-    return (preview?.text_content || '').split('\n');
-  }, [preview?.text_content]);
+  }, [activePreview?.text_content, selectedLanguage, mode, hasMinifiedLongLine]);
 
   const handleOpenNative = async () => {
-    if (!preview?.path) return;
+    if (!activePreview?.path) return;
     try {
-      await api.openFileNative(preview.path);
+      await api.openFileNative(activePreview.path);
     } catch (err) {
       alert(`Could not open file in external application: ${err}`);
-    }
-  };
-
-  const handleTogglePlayAudio = () => {
-    if (!audioRef.current) return;
-    if (isPlaying) {
-      audioRef.current.pause();
-      setIsPlaying(false);
-    } else {
-      audioRef.current.play().catch(console.error);
-      setIsPlaying(true);
     }
   };
 
@@ -266,33 +369,47 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
     }
   };
 
+  const stepBytes = mode === 'hex' ? 64 * 1024 : 256 * 1024;
+  const isChunkedView =
+    Boolean(activePreview) &&
+    (mode === 'text' || mode === 'syntax' || mode === 'hex') &&
+    (activePreview!.is_truncated || activePreview!.size > (activePreview!.chunk_size || stepBytes));
+
+  const windowStart = activePreview?.offset || 0;
+  const windowEnd = Math.min(
+    activePreview?.size || 0,
+    windowStart + (activePreview?.chunk_size || 0)
+  );
+  const windowPct =
+    activePreview && activePreview.size > 0
+      ? Math.min(100, (windowEnd / activePreview.size) * 100)
+      : 100;
+
   return (
     <div className="fixed inset-0 bg-nc-black/85 flex items-center justify-center p-3 z-50 font-mono select-none">
       <div className="bg-nc-blue border-4 border-nc-cyan text-nc-white w-full max-w-6xl h-[90vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Title Bar */}
-        <div className="bg-nc-cyan text-nc-black px-3 py-1 font-bold flex justify-between items-center text-xs border-b border-nc-brightcyan">
+        <div className="bg-nc-cyan text-nc-black px-3 py-1 font-bold flex justify-between items-center text-xs border-b border-nc-brightcyan gap-2">
           <div className="flex items-center space-x-2 truncate">
-            <span className="text-nc-darkblue bg-nc-yellow px-1 font-black">
-              F3 VIEW
+            <span className="text-nc-darkblue bg-nc-yellow px-1 font-black">F3 VIEW</span>
+            <span className="text-nc-darkblue bg-nc-white px-1.5 py-0.5 font-bold font-mono truncate max-w-md">
+              {activePreview?.filename || 'Loading...'}
             </span>
-            <span className="text-nc-darkblue bg-nc-white px-1.5 py-0.5 font-bold font-mono">
-              {preview?.filename || 'Loading...'}
+            <span className="text-nc-black text-[11px] flex-shrink-0">
+              ({formatHumanSize(activePreview?.size || 0)})
             </span>
-            <span className="text-nc-black text-[11px]">
-              ({preview?.size?.toLocaleString() || 0} bytes)
-            </span>
-            {preview?.media_type && (
-              <span className="bg-nc-darkblue text-nc-yellow px-1 text-[10px] font-black uppercase">
-                {preview.media_type}
+            {activePreview?.media_type && (
+              <span className="bg-nc-darkblue text-nc-yellow px-1 text-[10px] font-black uppercase flex-shrink-0">
+                {activePreview.media_type}
               </span>
             )}
           </div>
 
           {/* Mode Switchers */}
-          <div className="flex items-center space-x-1.5">
-            {preview?.media_type === 'image' && (
+          <div className="flex items-center space-x-1.5 flex-shrink-0">
+            {activePreview?.media_type === 'image' && (
               <button
-                onClick={() => setMode('image')}
+                onClick={() => switchMode('image')}
                 className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
                   mode === 'image'
                     ? 'bg-nc-yellow text-nc-black border-nc-black'
@@ -303,9 +420,9 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               </button>
             )}
 
-            {preview?.media_type === 'audio' && (
+            {activePreview?.media_type === 'audio' && (
               <button
-                onClick={() => setMode('audio')}
+                onClick={() => switchMode('audio')}
                 className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
                   mode === 'audio'
                     ? 'bg-nc-yellow text-nc-black border-nc-black'
@@ -316,9 +433,9 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               </button>
             )}
 
-            {preview?.media_type === 'video' && (
+            {activePreview?.media_type === 'video' && (
               <button
-                onClick={() => setMode('video')}
+                onClick={() => switchMode('video')}
                 className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
                   mode === 'video'
                     ? 'bg-nc-yellow text-nc-black border-nc-black'
@@ -329,9 +446,9 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               </button>
             )}
 
-            {(preview?.is_pdf || preview?.media_type === 'pdf') && (
+            {(activePreview?.is_pdf || activePreview?.media_type === 'pdf') && (
               <button
-                onClick={() => setMode('pdf')}
+                onClick={() => switchMode('pdf')}
                 className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
                   mode === 'pdf'
                     ? 'bg-nc-yellow text-nc-black border-nc-black'
@@ -342,36 +459,38 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               </button>
             )}
 
-            {preview?.text_content && (
-              <>
-                <button
-                  onClick={() => setMode('syntax')}
-                  className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
-                    mode === 'syntax'
-                      ? 'bg-nc-yellow text-nc-black border-nc-black'
-                      : 'bg-nc-darkblue text-nc-brightcyan border-nc-cyan hover:bg-nc-black'
-                  }`}
-                  title="Syntax Highlighting (Tab)"
-                >
-                  ⚡ SYNTAX
-                </button>
+            {(!activePreview?.is_binary || activePreview?.text_content !== null) &&
+              activePreview?.text_content !== undefined &&
+              activePreview?.text_content !== null && (
+                <>
+                  <button
+                    onClick={() => switchMode('syntax')}
+                    className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
+                      mode === 'syntax'
+                        ? 'bg-nc-yellow text-nc-black border-nc-black'
+                        : 'bg-nc-darkblue text-nc-brightcyan border-nc-cyan hover:bg-nc-black'
+                    }`}
+                    title="Syntax Highlighting (Tab)"
+                  >
+                    ⚡ SYNTAX
+                  </button>
 
-                <button
-                  onClick={() => setMode('text')}
-                  className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
-                    mode === 'text'
-                      ? 'bg-nc-yellow text-nc-black border-nc-black'
-                      : 'bg-nc-darkblue text-nc-white border-nc-cyan hover:bg-nc-black'
-                  }`}
-                  title="Plain Text Mode (Tab)"
-                >
-                  🔡 TEXT
-                </button>
-              </>
-            )}
+                  <button
+                    onClick={() => switchMode('text')}
+                    className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
+                      mode === 'text'
+                        ? 'bg-nc-yellow text-nc-black border-nc-black'
+                        : 'bg-nc-darkblue text-nc-white border-nc-cyan hover:bg-nc-black'
+                    }`}
+                    title="Plain Text Mode (Tab)"
+                  >
+                    🔡 TEXT
+                  </button>
+                </>
+              )}
 
             <button
-              onClick={() => setMode('hex')}
+              onClick={() => switchMode('hex')}
               className={`px-2 py-0.5 text-xs font-bold border transition-colors ${
                 mode === 'hex'
                   ? 'bg-nc-yellow text-nc-black border-nc-black'
@@ -399,7 +518,76 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
           </div>
         </div>
 
-        {/* Sub-header for Syntax mode (Language Selector) */}
+        {/* Large File Chunk / Offset Seek Bar */}
+        {isChunkedView && activePreview && (
+          <div className="bg-nc-black text-nc-yellow px-3 py-1.5 text-[11px] border-b border-nc-cyan flex flex-wrap items-center justify-between gap-2 font-bold">
+            <div className="flex items-center space-x-2">
+              <span className="bg-nc-yellow text-nc-black px-1.5 py-0.2 font-black text-[10px]">
+                LARGE FILE STREAM
+              </span>
+              <span className="text-nc-brightcyan">
+                Finestra: {formatHumanSize(windowStart)} – {formatHumanSize(windowEnd)} su{' '}
+                {formatHumanSize(activePreview.size)} ({windowPct.toFixed(1)}%)
+              </span>
+              {chunkLoading && (
+                <span className="text-nc-white animate-pulse">⏳ Lettura blocco…</span>
+              )}
+            </div>
+
+            <div className="flex items-center space-x-1.5">
+              <button
+                type="button"
+                disabled={windowStart === 0 || chunkLoading}
+                onClick={() => loadChunkAtOffset(0)}
+                className="px-2 py-0.5 bg-nc-darkblue text-nc-white border border-nc-cyan hover:bg-nc-cyan hover:text-nc-black disabled:opacity-35"
+                title="Vai all'inizio del file"
+              >
+                ⏮ Inizio
+              </button>
+              <button
+                type="button"
+                disabled={windowStart === 0 || chunkLoading}
+                onClick={() => loadChunkAtOffset(Math.max(0, windowStart - stepBytes))}
+                className="px-2 py-0.5 bg-nc-darkblue text-nc-white border border-nc-cyan hover:bg-nc-cyan hover:text-nc-black disabled:opacity-35"
+              >
+                ◀ -{formatHumanSize(stepBytes)}
+              </button>
+
+              <input
+                type="range"
+                min={0}
+                max={Math.max(0, activePreview.size - stepBytes)}
+                step={Math.max(16, Math.floor(activePreview.size / 500))}
+                value={Math.min(windowStart, Math.max(0, activePreview.size - stepBytes))}
+                onChange={(e) => loadChunkAtOffset(Number(e.target.value))}
+                className="w-28 accent-nc-yellow cursor-pointer"
+                title="Scorri rapidamente in qualsiasi punto del file"
+              />
+
+              <button
+                type="button"
+                disabled={!activePreview.has_more || chunkLoading}
+                onClick={() => loadChunkAtOffset(windowStart + stepBytes)}
+                className="px-2 py-0.5 bg-nc-darkblue text-nc-white border border-nc-cyan hover:bg-nc-cyan hover:text-nc-black disabled:opacity-35"
+              >
+                +{formatHumanSize(stepBytes)} ▶
+              </button>
+              <button
+                type="button"
+                disabled={!activePreview.has_more || chunkLoading}
+                onClick={() =>
+                  loadChunkAtOffset(Math.max(0, activePreview.size - stepBytes))
+                }
+                className="px-2 py-0.5 bg-nc-darkblue text-nc-white border border-nc-cyan hover:bg-nc-cyan hover:text-nc-black disabled:opacity-35"
+                title="Vai agli ultimi byte del file (tail)"
+              >
+                Fine ⏭
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Sub-header for Syntax mode */}
         {mode === 'syntax' && (
           <div className="bg-nc-darkblue text-nc-brightcyan px-3 py-1 text-xs border-b border-nc-cyan flex items-center justify-between font-bold">
             <div className="flex items-center space-x-2">
@@ -407,6 +595,11 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               <span className="text-nc-yellow uppercase">
                 [{selectedLanguage || 'PLAIN TEXT'}]
               </span>
+              {hasMinifiedLongLine && (
+                <span className="text-nc-gray text-[10px]">
+                  (righe minificate &gt; 8k caratteri: rendering veloce attivo)
+                </span>
+              )}
             </div>
             <div className="flex items-center space-x-2">
               <span className="text-[11px] text-nc-white">Override Language:</span>
@@ -436,7 +629,7 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
           </div>
         )}
 
-        {/* Sub-header for Image mode (Zoom controls and resolution) */}
+        {/* Sub-header for Image mode */}
         {mode === 'image' && (
           <div className="bg-nc-darkblue text-nc-brightcyan px-3 py-1 text-xs border-b border-nc-cyan flex items-center justify-between font-bold">
             <div className="flex items-center space-x-3">
@@ -447,15 +640,16 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                 </span>
               )}
               <span className="text-nc-white text-[11px]">
-                Type: {preview?.mime_type || 'image'}
+                Type: {activePreview?.mime_type || 'image'}
               </span>
             </div>
             <div className="flex items-center space-x-2">
               <span className="text-[11px] text-nc-white">Zoom:</span>
               <button
-                onClick={() => setImageZoom((prev) => (prev === 'fit' ? 0.75 : Math.max(0.25, prev - 0.25)))}
+                onClick={() =>
+                  setImageZoom((prev) => (prev === 'fit' ? 0.75 : Math.max(0.25, prev - 0.25)))
+                }
                 className="px-2 py-0.5 bg-nc-blue text-nc-white border border-nc-cyan hover:bg-nc-cyan hover:text-nc-black"
-                title="Zoom Out"
               >
                 -
               </button>
@@ -490,9 +684,10 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                 200%
               </button>
               <button
-                onClick={() => setImageZoom((prev) => (prev === 'fit' ? 1.25 : Math.min(5, prev + 0.25)))}
+                onClick={() =>
+                  setImageZoom((prev) => (prev === 'fit' ? 1.25 : Math.min(5, prev + 0.25)))
+                }
                 className="px-2 py-0.5 bg-nc-blue text-nc-white border border-nc-cyan hover:bg-nc-cyan hover:text-nc-black"
-                title="Zoom In"
               >
                 +
               </button>
@@ -506,12 +701,11 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
             <div className="flex items-center justify-center h-full text-nc-yellow text-sm font-bold animate-pulse">
               READING FILE CONTENT...
             </div>
-          ) : !preview ? (
+          ) : !activePreview ? (
             <div className="text-nc-brightred text-center mt-10">
               Failed to load preview for this file.
             </div>
           ) : mode === 'image' ? (
-            /* Image Viewer with Transparent Checkerboard Pattern */
             <div
               className="w-full h-full overflow-auto flex items-center justify-center p-4"
               style={{
@@ -522,10 +716,10 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                 backgroundColor: '#1c1c1c',
               }}
             >
-              {mediaBlobUrl ? (
+              {effectiveMediaUrl ? (
                 <img
-                  src={mediaBlobUrl}
-                  alt={preview.filename}
+                  src={effectiveMediaUrl}
+                  alt={activePreview.filename}
                   onLoad={(e) => {
                     const img = e.currentTarget;
                     setImageDimensions({ width: img.naturalWidth, height: img.naturalHeight });
@@ -541,7 +735,7 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                 />
               ) : (
                 <div className="flex flex-col items-center space-y-3 text-nc-yellow">
-                  <p>Image preview unavailable (file may exceed memory buffer).</p>
+                  <p>Image preview unavailable.</p>
                   <button
                     onClick={handleOpenNative}
                     className="bg-nc-cyan text-nc-black px-4 py-1.5 font-bold hover:bg-nc-yellow border border-nc-white text-xs"
@@ -552,12 +746,14 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               )}
             </div>
           ) : mode === 'audio' ? (
-            /* Retro DOS Audio Player Console */
             <div className="w-full h-full flex flex-col items-center justify-center p-6 bg-[#000044]">
-              {mediaBlobUrl && (
+              {effectiveMediaUrl && (
                 <audio
                   ref={audioRef}
-                  src={mediaBlobUrl}
+                  src={effectiveMediaUrl}
+                  autoPlay
+                  onPlay={() => setIsPlaying(true)}
+                  onPause={() => setIsPlaying(false)}
                   onTimeUpdate={handleAudioTimeUpdate}
                   onLoadedMetadata={handleAudioLoadedMetadata}
                   onEnded={() => setIsPlaying(false)}
@@ -565,31 +761,33 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               )}
 
               <div className="w-full max-w-xl bg-nc-blue border-4 border-nc-cyan shadow-2xl p-5 flex flex-col space-y-5">
-                {/* Audio Header */}
                 <div className="bg-nc-cyan text-nc-black px-3 py-1 font-black text-xs flex justify-between items-center">
                   <span>SOUND BLASTER 16 / NORTON AUDIO PLAYER</span>
-                  <span>{preview.mime_type || 'AUDIO'}</span>
+                  <span>{activePreview.mime_type || 'AUDIO'}</span>
                 </div>
 
-                {/* Track Info */}
                 <div className="border-2 border-nc-cyan bg-nc-black/60 p-3 flex flex-col space-y-1">
                   <div className="text-nc-brightcyan text-[11px] font-bold">TRACK NAME:</div>
-                  <div className="text-nc-yellow font-black text-sm truncate">{preview.filename}</div>
+                  <div className="text-nc-yellow font-black text-sm truncate">
+                    {activePreview.filename}
+                  </div>
                   <div className="text-nc-white text-[11px] flex justify-between pt-1">
-                    <span>SIZE: {(preview.size / 1024).toFixed(1)} KB</span>
+                    <span>SIZE: {formatHumanSize(activePreview.size)}</span>
                     <span>LENGTH: {formatTime(duration)}</span>
                   </div>
                 </div>
 
-                {/* Equalizer Visualizer */}
                 <div className="border border-nc-cyan/60 bg-nc-black/80 p-3">
                   <div className="text-[10px] text-nc-cyan font-bold mb-2 flex justify-between">
                     <span>SPECTRUM ANALYZER</span>
-                    <span>{isPlaying ? 'ACTIVE [PLAY]' : 'STANDBY'}</span>
+                    <span>{isPlaying ? 'ACTIVE [AUTO-PLAY]' : 'PAUSED'}</span>
                   </div>
                   <div className="flex items-end justify-between h-20 gap-1.5 px-2">
                     {audioBars.map((height, i) => (
-                      <div key={i} className="flex-1 flex flex-col justify-end items-center h-full gap-0.5">
+                      <div
+                        key={i}
+                        className="flex-1 flex flex-col justify-end items-center h-full gap-0.5"
+                      >
                         {Array.from({ length: 8 }).map((_, blockIdx) => {
                           const isLit = 8 - blockIdx <= height;
                           const blockColor =
@@ -612,7 +810,6 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                   </div>
                 </div>
 
-                {/* Scrubber / Progress */}
                 <div className="flex flex-col space-y-1">
                   <div className="flex justify-between text-xs font-bold text-nc-brightcyan">
                     <span>{formatTime(currentTime)}</span>
@@ -629,14 +826,13 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                   />
                 </div>
 
-                {/* Player Controls */}
                 <div className="flex items-center justify-between pt-2 border-t border-nc-cyan/40">
                   <div className="flex items-center space-x-2">
                     <button
                       onClick={handleTogglePlayAudio}
                       className="px-4 py-1.5 bg-nc-yellow text-nc-black font-black text-xs border border-nc-black hover:bg-nc-white active:bg-nc-cyan shadow"
                     >
-                      {isPlaying ? '⏸ PAUSE' : '▶ PLAY'}
+                      {isPlaying ? '⏸ PAUSE (Space)' : '▶ PLAY (Space)'}
                     </button>
                     <button
                       onClick={handleStopAudio}
@@ -665,20 +861,19 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               </div>
             </div>
           ) : mode === 'video' ? (
-            /* Retro Video Player Container */
             <div className="w-full h-full flex flex-col items-center justify-center p-4 bg-black">
-              {mediaBlobUrl ? (
+              {effectiveMediaUrl ? (
                 <div className="w-full h-full max-w-5xl max-h-[80vh] flex flex-col border-2 border-nc-cyan bg-nc-black shadow-2xl">
                   <div className="bg-nc-cyan text-nc-black px-3 py-1 font-bold text-xs flex justify-between items-center">
-                    <span>VIDEO PLAYBACK: {preview.filename}</span>
-                    <span>{videoResolution || preview.mime_type || 'VIDEO'}</span>
+                    <span>VIDEO STREAMING: {activePreview.filename}</span>
+                    <span>{videoResolution || activePreview.mime_type || 'VIDEO'}</span>
                   </div>
                   <div className="flex-1 bg-black flex items-center justify-center overflow-hidden">
                     <video
                       ref={videoRef}
-                      src={mediaBlobUrl}
+                      src={effectiveMediaUrl}
                       controls
-                      autoPlay={false}
+                      autoPlay
                       onLoadedMetadata={(e) => {
                         const vid = e.currentTarget;
                         setVideoResolution(`${vid.videoWidth} × ${vid.videoHeight}`);
@@ -689,7 +884,7 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                 </div>
               ) : (
                 <div className="flex flex-col items-center space-y-3 text-nc-yellow">
-                  <p>Video exceeds preview memory buffer limit.</p>
+                  <p>Video exceeds remote/archive buffer limit.</p>
                   <button
                     onClick={handleOpenNative}
                     className="bg-nc-cyan text-nc-black px-4 py-1.5 font-bold hover:bg-nc-yellow border border-nc-white text-xs"
@@ -699,14 +894,13 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                 </div>
               )}
             </div>
-          ) : mode === 'pdf' && (preview.is_pdf || preview.media_type === 'pdf') ? (
-            /* PDF Native Viewer via WKWebView */
+          ) : mode === 'pdf' && (activePreview.is_pdf || activePreview.media_type === 'pdf') ? (
             <div className="w-full h-full flex flex-col bg-neutral-900">
-              {mediaBlobUrl ? (
+              {effectiveMediaUrl ? (
                 <iframe
-                  src={mediaBlobUrl}
+                  src={effectiveMediaUrl}
                   className="w-full h-full border-0 bg-white"
-                  title={preview.filename}
+                  title={activePreview.filename}
                 />
               ) : (
                 <div className="flex flex-col items-center justify-center h-full text-nc-yellow space-y-3">
@@ -721,31 +915,44 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
               )}
             </div>
           ) : mode === 'syntax' ? (
-            /* Syntax Highlighted View with Line Numbers */
-            <div className="h-full overflow-auto p-3 text-xs font-mono select-text bg-[#000055]">
+            <div
+              ref={scrollContainerRef}
+              className="h-full overflow-auto p-3 text-xs font-mono select-text bg-[#000055]"
+            >
               <div className="flex font-mono leading-relaxed min-w-full">
-                {/* Line Numbers Column */}
                 <div className="select-none pr-3 text-right text-nc-cyan font-bold border-r border-nc-cyan/40 opacity-70">
                   {lines.map((_, i) => (
                     <div key={i}>{i + 1}</div>
                   ))}
                 </div>
-                {/* Highlighted Code Column */}
                 <pre
                   className="pl-3 overflow-x-visible whitespace-pre font-mono text-nc-white flex-1"
                   dangerouslySetInnerHTML={{ __html: highlightedCodeHtml }}
                 />
               </div>
+              {activePreview.has_more && (
+                <div className="mt-4 pt-2 border-t border-nc-cyan/40 text-center">
+                  <button
+                    type="button"
+                    disabled={chunkLoading}
+                    onClick={() => loadChunkAtOffset(windowStart + stepBytes)}
+                    className="bg-nc-yellow text-nc-black hover:bg-nc-white font-black px-4 py-1 text-xs border border-nc-black"
+                  >
+                    {chunkLoading
+                      ? '⏳ Caricamento blocco successivo…'
+                      : `Carica blocco successivo (+${formatHumanSize(stepBytes)}) ▶`}
+                  </button>
+                </div>
+              )}
             </div>
-          ) : mode === 'hex' || preview.is_binary ? (
-            /* Hex Viewer */
-            <div className="h-full overflow-auto p-3 text-xs font-mono">
+          ) : mode === 'hex' || activePreview.is_binary ? (
+            <div ref={scrollContainerRef} className="h-full overflow-auto p-3 text-xs font-mono">
               <div className="text-nc-cyan font-bold border-b border-nc-cyan/40 pb-1 mb-2 grid grid-cols-12 text-[11px]">
                 <div className="col-span-2">OFFSET</div>
                 <div className="col-span-7">HEX BYTES (00 - 0F)</div>
                 <div className="col-span-3">ASCII DUMP</div>
               </div>
-              {preview.hex_lines.map((line, idx) => (
+              {activePreview.hex_lines.map((line, idx) => (
                 <div
                   key={idx}
                   className="grid grid-cols-12 font-mono text-[11px] leading-tight hover:bg-nc-blue"
@@ -759,22 +966,48 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
                   </div>
                 </div>
               ))}
+              {activePreview.has_more && (
+                <div className="mt-4 pt-2 border-t border-nc-cyan/40 text-center">
+                  <button
+                    type="button"
+                    disabled={chunkLoading}
+                    onClick={() => loadChunkAtOffset(windowStart + 64 * 1024, true)}
+                    className="bg-nc-yellow text-nc-black hover:bg-nc-white font-black px-4 py-1 text-xs border border-nc-black"
+                  >
+                    {chunkLoading ? '⏳ Caricamento…' : 'Blocco Hex successivo (+64 KB) ▶'}
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
-            /* Plain Text Viewer */
-            <div className="h-full overflow-auto p-3 text-xs font-mono select-text bg-nc-darkblue">
+            <div
+              ref={scrollContainerRef}
+              className="h-full overflow-auto p-3 text-xs font-mono select-text bg-nc-darkblue"
+            >
               <div className="flex font-mono leading-relaxed min-w-full">
-                {/* Line Numbers */}
                 <div className="select-none pr-3 text-right text-nc-cyan font-bold border-r border-nc-cyan/40 opacity-60">
                   {lines.map((_, i) => (
                     <div key={i}>{i + 1}</div>
                   ))}
                 </div>
-                {/* Plain Text */}
                 <pre className="pl-3 overflow-x-visible whitespace-pre-wrap font-mono text-nc-white flex-1">
-                  {preview.text_content || 'Empty file.'}
+                  {activePreview.text_content || 'Empty file.'}
                 </pre>
               </div>
+              {activePreview.has_more && (
+                <div className="mt-4 pt-2 border-t border-nc-cyan/40 text-center">
+                  <button
+                    type="button"
+                    disabled={chunkLoading}
+                    onClick={() => loadChunkAtOffset(windowStart + stepBytes)}
+                    className="bg-nc-yellow text-nc-black hover:bg-nc-white font-black px-4 py-1 text-xs border border-nc-black"
+                  >
+                    {chunkLoading
+                      ? '⏳ Caricamento blocco successivo…'
+                      : `Carica blocco successivo (+${formatHumanSize(stepBytes)}) ▶`}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -782,8 +1015,8 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
         {/* Bottom Status Bar */}
         <div className="bg-nc-cyan text-nc-black px-3 py-1 text-[11px] font-bold flex justify-between items-center border-t border-nc-brightcyan">
           <div className="flex items-center space-x-3">
-            <span>Encoding: {preview?.encoding || 'Auto'}</span>
-            {preview?.text_content && lines.length > 0 && <span>Lines: {lines.length}</span>}
+            <span>Encoding: {activePreview?.encoding || 'Auto'}</span>
+            {activePreview?.text_content && lines.length > 0 && <span>Lines: {lines.length}</span>}
             <span className="text-nc-darkblue hidden sm:inline">
               Mode: <span className="uppercase font-black text-nc-red">[{mode}]</span>
             </span>
@@ -791,7 +1024,8 @@ export const ViewModal: React.FC<ViewModalProps> = ({ preview, loading, onClose 
 
           <div className="flex items-center space-x-3">
             <span className="hidden md:inline text-[10px]">
-              Press <span className="underline">Tab</span> to switch mode | <span className="underline">ESC</span> to exit
+              Press <span className="underline">Tab</span> to switch mode |{' '}
+              <span className="underline">ESC</span> to exit
             </span>
             <button
               onClick={onClose}

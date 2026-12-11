@@ -2,23 +2,28 @@ pub mod archive_vfs;
 pub mod commands;
 pub mod importers;
 pub mod local_fs;
+pub mod macos_ext;
 pub mod models;
 pub mod remote_fs;
 pub mod site_manager;
+pub mod stream_server;
 
 use commands::AppState;
 use remote_fs::RemoteManager;
 use std::sync::Arc;
 use std::time::Duration;
+use stream_server::StreamServer;
 use tauri::Emitter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let remote_manager = Arc::new(RemoteManager::new());
+    let stream_server = Arc::new(StreamServer::start());
 
     tauri::Builder::default()
         .manage(AppState {
             remote_manager: remote_manager.clone(),
+            stream_server: stream_server.clone(),
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -46,6 +51,10 @@ pub fn run() {
             commands::get_volumes,
             commands::list_directory,
             commands::read_file_preview,
+            commands::get_finder_preview,
+            commands::show_context_menu,
+            commands::rotate_image_file,
+            commands::set_finder_tags,
             commands::save_file_content,
             commands::open_file_native,
             commands::create_directory,

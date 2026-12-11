@@ -1,13 +1,22 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api';
-import { DirectoryListing, FileEntry, SortConfig, SortField, VolumeInfo } from './types';
+import { DirectoryListing, FileEntry, PanelTab, SortConfig, SortField, VolumeInfo } from './types';
 import {
   ThemeColors,
   applyThemeToDocument,
   loadSavedTheme,
   saveThemeToStorage,
 } from './theme';
+import {
+  ShortcutActionId,
+  ShortcutMap,
+  eventToShortcut,
+  findActionByShortcut,
+  formatShortcutForDisplay,
+  loadSavedShortcuts,
+  saveShortcutsToStorage,
+} from './shortcuts';
 import { HeaderBar } from './components/HeaderBar';
 import { FilePanel } from './components/FilePanel';
 import { FunctionBar } from './components/FunctionBar';
@@ -21,13 +30,90 @@ import { MkDirModal } from './components/modals/MkDirModal';
 import { DeleteModal } from './components/modals/DeleteModal';
 import { SiteManagerModal } from './components/modals/SiteManagerModal';
 import { ArchiveModal } from './components/modals/ArchiveModal';
-import { ThemeModal } from './components/modals/ThemeModal';
+import { SettingsModal, SettingsSection } from './components/modals/SettingsModal';
+import { SourceSelectorModal } from './components/modals/SourceSelectorModal';
 import { DuplicateModal } from './components/modals/DuplicateModal';
 
 interface PendingFocus {
   targetPath?: string;
   targetName?: string;
   resetToTop?: boolean;
+}
+
+interface SavedTabSpec {
+  path: string;
+  showHidden: boolean;
+  sort: SortConfig;
+}
+
+interface SavedWorkspaceSession {
+  activePane: 'left' | 'right';
+  leftTabs: SavedTabSpec[];
+  activeLeftIndex: number;
+  rightTabs: SavedTabSpec[];
+  activeRightIndex: number;
+}
+
+const SESSION_STORAGE_KEY = 'nortonmac_session_v1';
+
+function loadSavedWorkspaceSession(): SavedWorkspaceSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed as SavedWorkspaceSession;
+  } catch {
+    return null;
+  }
+}
+
+function saveWorkspaceSession(
+  activePane: 'left' | 'right',
+  leftTabs: PanelTab[],
+  activeLeftTabId: string,
+  rightTabs: PanelTab[],
+  activeRightTabId: string
+): void {
+  try {
+    const validLeft = leftTabs.filter((t) => Boolean(t.path));
+    const validRight = rightTabs.filter((t) => Boolean(t.path));
+    if (validLeft.length === 0 && validRight.length === 0) return;
+
+    const payload: SavedWorkspaceSession = {
+      activePane,
+      leftTabs: validLeft.map((t) => ({
+        path: t.path,
+        showHidden: t.showHidden,
+        sort: t.sort,
+      })),
+      activeLeftIndex: Math.max(
+        0,
+        validLeft.findIndex((t) => t.id === activeLeftTabId)
+      ),
+      rightTabs: validRight.map((t) => ({
+        path: t.path,
+        showHidden: t.showHidden,
+        sort: t.sort,
+      })),
+      activeRightIndex: Math.max(
+        0,
+        validRight.findIndex((t) => t.id === activeRightTabId)
+      ),
+    };
+    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
+  } catch (e) {
+    console.warn('Failed to persist session:', e);
+  }
+}
+
+function isRemoteOrArchivePath(p: string): boolean {
+  return (
+    p.startsWith('ftp://') ||
+    p.startsWith('ftps://') ||
+    p.startsWith('sftp://') ||
+    p.startsWith('archive://')
+  );
 }
 
 function getExitedChildInfo(fromPath: string): { targetPath: string; targetName: string } {
@@ -183,35 +269,88 @@ export const App: React.FC = () => {
   const [volumes, setVolumes] = useState<VolumeInfo[]>([]);
   const [homeDir, setHomeDir] = useState<string>('');
 
-  // Theme State
+  // Theme & Shortcuts Settings State
   const [themeColors, setThemeColors] = useState<ThemeColors>(() => loadSavedTheme());
-  const [themeOpen, setThemeOpen] = useState(false);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadSavedShortcuts());
+  const [settingsState, setSettingsState] = useState<{ open: boolean; section: SettingsSection }>({
+    open: false,
+    section: 'shortcuts',
+  });
 
-  // Left Panel State
-  const [leftPath, setLeftPath] = useState<string>('');
-  const [leftListing, setLeftListing] = useState<DirectoryListing | null>(null);
-  const [leftIndex, setLeftIndex] = useState<number>(0);
-  const [leftSelected, setLeftSelected] = useState<Set<string>>(new Set());
-  const [leftShowHidden, setLeftShowHidden] = useState<boolean>(false);
-  const [leftSort, setLeftSort] = useState<SortConfig>({ field: 'name', direction: 'asc' });
+  // Tab generator counter
+  const tabSeqRef = useRef<number>(2);
 
-  // Right Panel State
-  const [rightPath, setRightPath] = useState<string>('');
-  const [rightListing, setRightListing] = useState<DirectoryListing | null>(null);
-  const [rightIndex, setRightIndex] = useState<number>(0);
-  const [rightSelected, setRightSelected] = useState<Set<string>>(new Set());
-  const [rightShowHidden, setRightShowHidden] = useState<boolean>(false);
-  const [rightSort, setRightSort] = useState<SortConfig>({ field: 'name', direction: 'asc' });
+  // Left Panel Multi-Tab State
+  const [leftTabs, setLeftTabs] = useState<PanelTab[]>([
+    {
+      id: 'left-1',
+      path: '',
+      listing: null,
+      selectedIndex: 0,
+      selectedPaths: new Set(),
+      showHidden: false,
+      sort: { field: 'name', direction: 'asc' },
+      loading: false,
+    },
+  ]);
+  const [activeLeftTabId, setActiveLeftTabId] = useState<string>('left-1');
+
+  // Right Panel Multi-Tab State
+  const [rightTabs, setRightTabs] = useState<PanelTab[]>([
+    {
+      id: 'right-1',
+      path: '',
+      listing: null,
+      selectedIndex: 0,
+      selectedPaths: new Set(),
+      showHidden: false,
+      sort: { field: 'name', direction: 'asc' },
+      loading: false,
+    },
+  ]);
+  const [activeRightTabId, setActiveRightTabId] = useState<string>('right-1');
+
+  // Keep synchronous refs to avoid stale closures in async refreshes & event handlers
+  const leftTabsRef = useRef<PanelTab[]>(leftTabs);
+  leftTabsRef.current = leftTabs;
+  const activeLeftTabIdRef = useRef<string>(activeLeftTabId);
+  activeLeftTabIdRef.current = activeLeftTabId;
+
+  const rightTabsRef = useRef<PanelTab[]>(rightTabs);
+  rightTabsRef.current = rightTabs;
+  const activeRightTabIdRef = useRef<string>(activeRightTabId);
+  activeRightTabIdRef.current = activeRightTabId;
+
+  const homeDirRef = useRef<string>(homeDir);
+  homeDirRef.current = homeDir;
+
+  // Derived active tabs for Left and Right
+  const activeLeftTab = useMemo(
+    () => leftTabs.find((t) => t.id === activeLeftTabId) || leftTabs[0],
+    [leftTabs, activeLeftTabId]
+  );
+  const activeRightTab = useMemo(
+    () => rightTabs.find((t) => t.id === activeRightTabId) || rightTabs[0],
+    [rightTabs, activeRightTabId]
+  );
+
+  const leftPath = activeLeftTab?.path || '';
+  const leftListing = activeLeftTab?.listing || null;
+  const leftIndex = activeLeftTab?.selectedIndex || 0;
+  const leftSelected = activeLeftTab?.selectedPaths || new Set<string>();
+  const leftShowHidden = activeLeftTab?.showHidden || false;
+  const leftSort = activeLeftTab?.sort || { field: 'name', direction: 'asc' };
+
+  const rightPath = activeRightTab?.path || '';
+  const rightListing = activeRightTab?.listing || null;
+  const rightIndex = activeRightTab?.selectedIndex || 0;
+  const rightSelected = activeRightTab?.selectedPaths || new Set<string>();
+  const rightShowHidden = activeRightTab?.showHidden || false;
+  const rightSort = activeRightTab?.sort || { field: 'name', direction: 'asc' };
 
   // Calculated directory/item sizes (triggered by Spacebar / Selection)
   const [calculatedSizes, setCalculatedSizes] = useState<Record<string, number>>({});
   const [calculatingPaths, setCalculatingPaths] = useState<Set<string>>(new Set());
-
-  // Refs for keeping focus index aligned with active sort during async refreshes
-  const leftSortRef = useRef<SortConfig>(leftSort);
-  leftSortRef.current = leftSort;
-  const rightSortRef = useRef<SortConfig>(rightSort);
-  rightSortRef.current = rightSort;
   const calculatedSizesRef = useRef<Record<string, number>>(calculatedSizes);
   calculatedSizesRef.current = calculatedSizes;
 
@@ -240,16 +379,23 @@ export const App: React.FC = () => {
     }, 1500);
   }, []);
 
-  // Pending cursor target when navigating up/down directories
-  const pendingFocusRef = useRef<{ left: PendingFocus | null; right: PendingFocus | null }>({
-    left: null,
-    right: null,
-  });
+  // Pending cursor target keyed by tabId when navigating up/down directories or duplicating
+  const pendingFocusRef = useRef<Record<string, PendingFocus>>({});
+  // Request sequence counter per tabId so stale async listings never overwrite newer ones
+  const tabReqSeqRef = useRef<Record<string, number>>({});
 
   // Modals
   const [helpOpen, setHelpOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [siteManagerOpen, setSiteManagerOpen] = useState(false);
+  const [siteManagerTargetPane, setSiteManagerTargetPane] = useState<'left' | 'right' | null>(null);
+  const [sourceSelectorState, setSourceSelectorState] = useState<{
+    open: boolean;
+    targetPane: 'left' | 'right';
+  }>({
+    open: false,
+    targetPane: 'left',
+  });
   const [viewState, setViewState] = useState<{ open: boolean; preview: any; loading: boolean }>({
     open: false,
     preview: null,
@@ -307,6 +453,62 @@ export const App: React.FC = () => {
     message: '',
   });
 
+  // Finder Preview State (Hover on file OR Spacebar Quick Look -> shown on opposite tab)
+  const [hoverPreview, setHoverPreview] = useState<{
+    sourcePane: 'left' | 'right';
+    entry: FileEntry;
+  } | null>(null);
+  const [spacePreviewOpen, setSpacePreviewOpen] = useState<boolean>(false);
+  const hoverEnterTimerRef = useRef<number | null>(null);
+  const hoverLeaveTimerRef = useRef<number | null>(null);
+  const overlayHoveredRef = useRef<boolean>(false);
+  const sessionReadyRef = useRef<boolean>(false);
+  const activePaneRef = useRef<'left' | 'right'>(activePane);
+  activePaneRef.current = activePane;
+
+  const handleHoverEntry = useCallback((pane: 'left' | 'right', entry: FileEntry | null) => {
+    if (hoverEnterTimerRef.current !== null) {
+      window.clearTimeout(hoverEnterTimerRef.current);
+      hoverEnterTimerRef.current = null;
+    }
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = null;
+    }
+
+    if (entry && entry.name !== '..' && !entry.is_dir) {
+      hoverEnterTimerRef.current = window.setTimeout(() => {
+        setHoverPreview({ sourcePane: pane, entry });
+      }, 65);
+    } else {
+      hoverLeaveTimerRef.current = window.setTimeout(() => {
+        if (!overlayHoveredRef.current) {
+          setHoverPreview((prev) => (prev?.sourcePane === pane ? null : prev));
+        }
+      }, 220);
+    }
+  }, []);
+
+  const handleOverlayMouseEnter = useCallback(() => {
+    overlayHoveredRef.current = true;
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = null;
+    }
+  }, []);
+
+  const handleOverlayMouseLeave = useCallback(() => {
+    overlayHoveredRef.current = false;
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current);
+    }
+    hoverLeaveTimerRef.current = window.setTimeout(() => {
+      if (!overlayHoveredRef.current) {
+        setHoverPreview(null);
+      }
+    }, 140);
+  }, []);
+
   // Apply persisted theme CSS variables immediately
   useEffect(() => {
     applyThemeToDocument(themeColors);
@@ -321,25 +523,318 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Initial load
+  // Update a specific tab safely
+  const updateTab = useCallback(
+    (pane: 'left' | 'right', tabId: string, updater: (tab: PanelTab) => PanelTab) => {
+      const setter = pane === 'left' ? setLeftTabs : setRightTabs;
+      setter((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
+    },
+    []
+  );
+
+  // Core refresh routine for a panel/tab (supports awaited post-transfer refreshes & silent live sync)
+  const refreshTab = useCallback(
+    async (
+      pane: 'left' | 'right',
+      tabId?: string,
+      overridePath?: string,
+      overrideShowHidden?: boolean,
+      options?: { silent?: boolean; silentFallbackToHome?: boolean }
+    ) => {
+      const tabs = pane === 'left' ? leftTabsRef.current : rightTabsRef.current;
+      const fallbackId =
+        pane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      const targetTabId = tabId || fallbackId || tabs[0]?.id;
+      if (!targetTabId) return;
+
+      const tab = tabs.find((t) => t.id === targetTabId);
+      const targetPath = overridePath !== undefined ? overridePath : tab?.path || '';
+      const showHidden =
+        overrideShowHidden !== undefined ? overrideShowHidden : tab?.showHidden ?? false;
+
+      if (!targetPath) return;
+
+      const reqSeq = (tabReqSeqRef.current[targetTabId] || 0) + 1;
+      tabReqSeqRef.current[targetTabId] = reqSeq;
+
+      if (!options?.silent) {
+        updateTab(pane, targetTabId, (t) => ({ ...t, loading: true }));
+      }
+
+      try {
+        const listing = await api.listDirectory(targetPath, showHidden);
+        // Ignore superseded requests
+        if (tabReqSeqRef.current[targetTabId] !== reqSeq) {
+          return;
+        }
+
+        const pending = pendingFocusRef.current[targetTabId] || null;
+        delete pendingFocusRef.current[targetTabId];
+
+        updateTab(pane, targetTabId, (t) => {
+          const prevSorted = t.listing
+            ? sortDirectoryEntries(t.listing.entries, t.sort, calculatedSizesRef.current)
+            : [];
+          const prevFocusedPath = prevSorted[t.selectedIndex]?.path;
+
+          const newSorted = sortDirectoryEntries(
+            listing.entries,
+            t.sort,
+            calculatedSizesRef.current
+          );
+
+          let nextIndex = t.selectedIndex;
+          if (pending?.targetPath || pending?.targetName) {
+            const matchIdx = newSorted.findIndex(
+              (e) =>
+                (pending.targetPath && e.path === pending.targetPath) ||
+                (pending.targetName && e.name === pending.targetName)
+            );
+            nextIndex = matchIdx >= 0 ? matchIdx : 0;
+          } else if (pending?.resetToTop) {
+            nextIndex = 0;
+          } else if (t.listing && t.listing.path === listing.path && prevFocusedPath) {
+            // Preserve focused row by exact entry path during in-place refresh
+            const sameIdx = newSorted.findIndex((e) => e.path === prevFocusedPath);
+            if (sameIdx >= 0) {
+              nextIndex = sameIdx;
+            } else {
+              nextIndex = Math.min(t.selectedIndex, Math.max(0, newSorted.length - 1));
+            }
+          } else {
+            nextIndex = Math.min(t.selectedIndex, Math.max(0, newSorted.length - 1));
+          }
+
+          // Keep selections only for entries that still exist in the directory
+          const validEntryPaths = new Set(listing.entries.map((e) => e.path));
+          const nextSelected = new Set<string>();
+          t.selectedPaths.forEach((p) => {
+            if (validEntryPaths.has(p)) {
+              nextSelected.add(p);
+            }
+          });
+
+          return {
+            ...t,
+            path: targetPath,
+            showHidden,
+            listing,
+            selectedIndex: nextIndex,
+            selectedPaths: nextSelected,
+            loading: false,
+          };
+        });
+      } catch (err: any) {
+        if (tabReqSeqRef.current[targetTabId] !== reqSeq) {
+          return;
+        }
+        delete pendingFocusRef.current[targetTabId];
+        updateTab(pane, targetTabId, (t) => ({ ...t, loading: false }));
+
+        if (options?.silentFallbackToHome) {
+          const fallbackHome = homeDirRef.current || '/';
+          if (fallbackHome !== targetPath) {
+            updateTab(pane, targetTabId, (t) => ({
+              ...t,
+              path: fallbackHome,
+              selectedPaths: new Set(),
+            }));
+            pendingFocusRef.current[targetTabId] = { resetToTop: true };
+            await refreshTab(pane, targetTabId, fallbackHome, showHidden, { silent: true });
+          }
+        } else if (!options?.silent) {
+          console.error(`Failed to list ${pane} directory:`, err);
+          const msg = typeof err === 'string' ? err : err?.message || JSON.stringify(err);
+          setErrorAlert({
+            open: true,
+            title: 'DIRECTORY READ ERROR',
+            message: `Failed to open directory:\n${targetPath}\n\n${msg}`,
+          });
+          if (
+            targetPath.startsWith('ftp://') ||
+            targetPath.startsWith('ftps://') ||
+            targetPath.startsWith('sftp://') ||
+            targetPath.startsWith('/Volumes/')
+          ) {
+            const fallbackHome = homeDirRef.current;
+            if (fallbackHome && fallbackHome !== targetPath) {
+              updateTab(pane, targetTabId, (t) => ({
+                ...t,
+                path: fallbackHome,
+                selectedPaths: new Set(),
+              }));
+              pendingFocusRef.current[targetTabId] = { resetToTop: true };
+              refreshTab(pane, targetTabId, fallbackHome, showHidden);
+            }
+          }
+        }
+      }
+    },
+    [updateTab]
+  );
+
+  const refreshLeft = useCallback(
+    (path?: string, options?: { silent?: boolean }) =>
+      refreshTab('left', activeLeftTabIdRef.current, path, undefined, options),
+    [refreshTab]
+  );
+
+  const refreshRight = useCallback(
+    (path?: string, options?: { silent?: boolean }) =>
+      refreshTab('right', activeRightTabIdRef.current, path, undefined, options),
+    [refreshTab]
+  );
+
+  const refreshBoth = useCallback(
+    async (options?: { silent?: boolean }) => {
+      await Promise.all([refreshLeft(undefined, options), refreshRight(undefined, options)]);
+    },
+    [refreshLeft, refreshRight]
+  );
+
+  // Initial load (restores last opened folders & tabs from previous session)
   useEffect(() => {
     const init = async () => {
       try {
         const home = await api.getHomeDirectory();
         setHomeDir(home);
-        setLeftPath(home);
-        setRightPath(`${home}/Downloads`);
+        homeDirRef.current = home;
+
+        const downloads = `${home}/Downloads`;
+        const saved = loadSavedWorkspaceSession();
+
+        const sanitizeSavedPath = (p: string, fallback: string) => {
+          if (!p) return fallback;
+          // Unconnected remote sessions at cold boot fallback cleanly to local folder
+          if (p.startsWith('ftp://') || p.startsWith('ftps://') || p.startsWith('sftp://')) {
+            return fallback;
+          }
+          return p;
+        };
+
+        let initLeftTabs: PanelTab[];
+        let initLeftActiveId: string;
+        let initRightTabs: PanelTab[];
+        let initRightActiveId: string;
+
+        if (saved && saved.leftTabs?.length > 0 && saved.rightTabs?.length > 0) {
+          if (saved.activePane === 'left' || saved.activePane === 'right') {
+            setActivePane(saved.activePane);
+          }
+          initLeftTabs = saved.leftTabs.map((st) => ({
+            id: `left-tab-${++tabSeqRef.current}`,
+            path: sanitizeSavedPath(st.path, home),
+            listing: null,
+            selectedIndex: 0,
+            selectedPaths: new Set(),
+            showHidden: Boolean(st.showHidden),
+            sort: st.sort || { field: 'name', direction: 'asc' },
+            loading: false,
+          }));
+          const lIdx = Math.min(Math.max(0, saved.activeLeftIndex || 0), initLeftTabs.length - 1);
+          initLeftActiveId = initLeftTabs[lIdx].id;
+
+          initRightTabs = saved.rightTabs.map((st) => ({
+            id: `right-tab-${++tabSeqRef.current}`,
+            path: sanitizeSavedPath(st.path, downloads),
+            listing: null,
+            selectedIndex: 0,
+            selectedPaths: new Set(),
+            showHidden: Boolean(st.showHidden),
+            sort: st.sort || { field: 'name', direction: 'asc' },
+            loading: false,
+          }));
+          const rIdx = Math.min(Math.max(0, saved.activeRightIndex || 0), initRightTabs.length - 1);
+          initRightActiveId = initRightTabs[rIdx].id;
+        } else {
+          initLeftTabs = [
+            {
+              id: 'left-1',
+              path: home,
+              listing: null,
+              selectedIndex: 0,
+              selectedPaths: new Set(),
+              showHidden: false,
+              sort: { field: 'name', direction: 'asc' },
+              loading: false,
+            },
+          ];
+          initLeftActiveId = 'left-1';
+
+          initRightTabs = [
+            {
+              id: 'right-1',
+              path: downloads,
+              listing: null,
+              selectedIndex: 0,
+              selectedPaths: new Set(),
+              showHidden: false,
+              sort: { field: 'name', direction: 'asc' },
+              loading: false,
+            },
+          ];
+          initRightActiveId = 'right-1';
+        }
+
+        setLeftTabs(initLeftTabs);
+        leftTabsRef.current = initLeftTabs;
+        setActiveLeftTabId(initLeftActiveId);
+        activeLeftTabIdRef.current = initLeftActiveId;
+
+        setRightTabs(initRightTabs);
+        rightTabsRef.current = initRightTabs;
+        setActiveRightTabId(initRightActiveId);
+        activeRightTabIdRef.current = initRightActiveId;
 
         const vols = await api.getVolumes();
         setVolumes(vols);
+
+        const activeL = initLeftTabs.find((t) => t.id === initLeftActiveId)!;
+        const activeR = initRightTabs.find((t) => t.id === initRightActiveId)!;
+
+        await Promise.all([
+          refreshTab('left', activeL.id, activeL.path, activeL.showHidden, {
+            silentFallbackToHome: true,
+          }),
+          refreshTab('right', activeR.id, activeR.path, activeR.showHidden, {
+            silentFallbackToHome: true,
+          }),
+        ]);
+        sessionReadyRef.current = true;
       } catch (e) {
         console.error('Initialization error:', e);
+        sessionReadyRef.current = true;
       }
     };
     init();
+  }, [refreshTab]);
+
+  // Persist open folders & tabs automatically on change and on app exit
+  useEffect(() => {
+    if (!sessionReadyRef.current) return;
+    saveWorkspaceSession(activePane, leftTabs, activeLeftTabId, rightTabs, activeRightTabId);
+  }, [activePane, leftTabs, activeLeftTabId, rightTabs, activeRightTabId]);
+
+  useEffect(() => {
+    const persistOnExit = () => {
+      if (!sessionReadyRef.current) return;
+      saveWorkspaceSession(
+        activePaneRef.current,
+        leftTabsRef.current,
+        activeLeftTabIdRef.current,
+        rightTabsRef.current,
+        activeRightTabIdRef.current
+      );
+    };
+    window.addEventListener('beforeunload', persistOnExit);
+    window.addEventListener('pagehide', persistOnExit);
+    return () => {
+      window.removeEventListener('beforeunload', persistOnExit);
+      window.removeEventListener('pagehide', persistOnExit);
+    };
   }, []);
 
-  // Real-time external disk mount/unmount subscription + window focus sync
+  // Real-time external disk mount/unmount subscription + window focus auto-refresh for local panels
   useEffect(() => {
     let unlistenFn: (() => void) | undefined;
 
@@ -355,6 +850,14 @@ export const App: React.FC = () => {
 
     const onFocus = () => {
       refreshVolumes();
+      const lTab = leftTabsRef.current.find((t) => t.id === activeLeftTabIdRef.current);
+      const rTab = rightTabsRef.current.find((t) => t.id === activeRightTabIdRef.current);
+      if (lTab && lTab.path && !isRemoteOrArchivePath(lTab.path)) {
+        refreshTab('left', lTab.id, undefined, undefined, { silent: true });
+      }
+      if (rTab && rTab.path && !isRemoteOrArchivePath(rTab.path)) {
+        refreshTab('right', rTab.id, undefined, undefined, { silent: true });
+      }
     };
     window.addEventListener('focus', onFocus);
 
@@ -362,9 +865,42 @@ export const App: React.FC = () => {
       if (unlistenFn) unlistenFn();
       window.removeEventListener('focus', onFocus);
     };
-  }, [refreshVolumes]);
+  }, [refreshVolumes, refreshTab]);
 
-  // Handle unplugged external drives gracefully if a panel was inside /Volumes/<Drive>
+  const anyModalOpen =
+    helpOpen ||
+    menuOpen ||
+    siteManagerOpen ||
+    sourceSelectorState.open ||
+    settingsState.open ||
+    viewState.open ||
+    editState.open ||
+    mkdirOpen ||
+    deleteState.open ||
+    copyMoveState.open ||
+    duplicateState.open ||
+    archiveState.open ||
+    errorAlert.open;
+
+  // Lightweight background sync for active LOCAL tabs when focused and idle
+  // (ensures files copied/downloaded externally in Finder/Browser appear automatically)
+  useEffect(() => {
+    if (anyModalOpen || quickSearch.query) return;
+    const timer = window.setInterval(() => {
+      if (!document.hasFocus()) return;
+      const lTab = leftTabsRef.current.find((t) => t.id === activeLeftTabIdRef.current);
+      const rTab = rightTabsRef.current.find((t) => t.id === activeRightTabIdRef.current);
+      if (lTab && lTab.path && !isRemoteOrArchivePath(lTab.path) && !lTab.loading) {
+        refreshTab('left', lTab.id, undefined, undefined, { silent: true });
+      }
+      if (rTab && rTab.path && !isRemoteOrArchivePath(rTab.path) && !rTab.loading) {
+        refreshTab('right', rTab.id, undefined, undefined, { silent: true });
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [anyModalOpen, quickSearch.query, refreshTab]);
+
+  // Handle unplugged external drives gracefully across ALL tabs if any tab was inside /Volumes/<Drive>
   useEffect(() => {
     if (!homeDir || volumes.length === 0) return;
 
@@ -375,17 +911,46 @@ export const App: React.FC = () => {
       );
     };
 
-    if (leftPath && !isStillMounted(leftPath)) {
-      pendingFocusRef.current.left = { resetToTop: true };
-      setLeftSelected(new Set());
-      setLeftPath(homeDir);
+    for (const tab of leftTabsRef.current) {
+      if (tab.path && !isStillMounted(tab.path)) {
+        pendingFocusRef.current[tab.id] = { resetToTop: true };
+        updateTab('left', tab.id, (t) => ({ ...t, path: homeDir, selectedPaths: new Set() }));
+        if (tab.id === activeLeftTabIdRef.current) {
+          refreshTab('left', tab.id, homeDir, tab.showHidden);
+        }
+      }
     }
-    if (rightPath && !isStillMounted(rightPath)) {
-      pendingFocusRef.current.right = { resetToTop: true };
-      setRightSelected(new Set());
-      setRightPath(homeDir);
+
+    for (const tab of rightTabsRef.current) {
+      if (tab.path && !isStillMounted(tab.path)) {
+        pendingFocusRef.current[tab.id] = { resetToTop: true };
+        updateTab('right', tab.id, (t) => ({ ...t, path: homeDir, selectedPaths: new Set() }));
+        if (tab.id === activeRightTabIdRef.current) {
+          refreshTab('right', tab.id, homeDir, tab.showHidden);
+        }
+      }
     }
-  }, [volumes, leftPath, rightPath, homeDir]);
+  }, [volumes, homeDir, updateTab, refreshTab]);
+
+  // If active tab is currently viewing /Volumes directly, refresh it when disks change
+  useEffect(() => {
+    if (leftPath === '/Volumes') refreshLeft('/Volumes', { silent: true });
+    if (rightPath === '/Volumes') refreshRight('/Volumes', { silent: true });
+  }, [volumes, leftPath, rightPath, refreshLeft, refreshRight]);
+
+  // Reset quick-jump buffer & hover preview when changing panel or directory
+  useEffect(() => {
+    clearQuickSearch();
+    setHoverPreview(null);
+  }, [activePane, leftPath, rightPath, activeLeftTabId, activeRightTabId, clearQuickSearch]);
+
+  useEffect(() => {
+    return () => {
+      if (quickSearchTimerRef.current !== null) {
+        window.clearTimeout(quickSearchTimerRef.current);
+      }
+    };
+  }, []);
 
   // Trigger async recursive size calculation on item/directory
   const triggerSizeCalculation = useCallback((entry: FileEntry) => {
@@ -418,131 +983,6 @@ export const App: React.FC = () => {
       });
   }, []);
 
-  // Refresh left panel
-  const refreshLeft = useCallback(async (path?: string) => {
-    const targetPath = path || leftPath;
-    if (!targetPath) return;
-    try {
-      const listing = await api.listDirectory(targetPath, leftShowHidden);
-      const pending = pendingFocusRef.current.left;
-      pendingFocusRef.current.left = null;
-
-      setLeftListing(listing);
-
-      const sortedEntries = sortDirectoryEntries(
-        listing.entries,
-        leftSortRef.current,
-        calculatedSizesRef.current
-      );
-
-      if (pending?.targetPath || pending?.targetName) {
-        const matchIdx = sortedEntries.findIndex(
-          (e) =>
-            (pending.targetPath && e.path === pending.targetPath) ||
-            (pending.targetName && e.name === pending.targetName)
-        );
-        setLeftIndex(matchIdx >= 0 ? matchIdx : 0);
-      } else if (pending?.resetToTop) {
-        setLeftIndex(0);
-      } else {
-        setLeftIndex((prev) => Math.min(prev, Math.max(0, sortedEntries.length - 1)));
-      }
-    } catch (err: any) {
-      pendingFocusRef.current.left = null;
-      console.error('Failed to list left directory:', err);
-      const msg = typeof err === 'string' ? err : err?.message || JSON.stringify(err);
-      setErrorAlert({
-        open: true,
-        title: 'DIRECTORY READ ERROR',
-        message: `Failed to open directory:\n${targetPath}\n\n${msg}`,
-      });
-      if (
-        targetPath.startsWith('ftp://') ||
-        targetPath.startsWith('ftps://') ||
-        targetPath.startsWith('sftp://') ||
-        targetPath.startsWith('/Volumes/')
-      ) {
-        setLeftPath(homeDir);
-      }
-    }
-  }, [leftPath, leftShowHidden, homeDir]);
-
-  // Refresh right panel
-  const refreshRight = useCallback(async (path?: string) => {
-    const targetPath = path || rightPath;
-    if (!targetPath) return;
-    try {
-      const listing = await api.listDirectory(targetPath, rightShowHidden);
-      const pending = pendingFocusRef.current.right;
-      pendingFocusRef.current.right = null;
-
-      setRightListing(listing);
-
-      const sortedEntries = sortDirectoryEntries(
-        listing.entries,
-        rightSortRef.current,
-        calculatedSizesRef.current
-      );
-
-      if (pending?.targetPath || pending?.targetName) {
-        const matchIdx = sortedEntries.findIndex(
-          (e) =>
-            (pending.targetPath && e.path === pending.targetPath) ||
-            (pending.targetName && e.name === pending.targetName)
-        );
-        setRightIndex(matchIdx >= 0 ? matchIdx : 0);
-      } else if (pending?.resetToTop) {
-        setRightIndex(0);
-      } else {
-        setRightIndex((prev) => Math.min(prev, Math.max(0, sortedEntries.length - 1)));
-      }
-    } catch (err: any) {
-      pendingFocusRef.current.right = null;
-      console.error('Failed to list right directory:', err);
-      const msg = typeof err === 'string' ? err : err?.message || JSON.stringify(err);
-      setErrorAlert({
-        open: true,
-        title: 'DIRECTORY READ ERROR',
-        message: `Failed to open directory:\n${targetPath}\n\n${msg}`,
-      });
-      if (
-        targetPath.startsWith('ftp://') ||
-        targetPath.startsWith('ftps://') ||
-        targetPath.startsWith('sftp://') ||
-        targetPath.startsWith('/Volumes/')
-      ) {
-        setRightPath(homeDir);
-      }
-    }
-  }, [rightPath, rightShowHidden, homeDir]);
-
-  // If a panel is currently viewing /Volumes directly, refresh it when disks change
-  useEffect(() => {
-    if (leftPath === '/Volumes') refreshLeft('/Volumes');
-    if (rightPath === '/Volumes') refreshRight('/Volumes');
-  }, [volumes]);
-
-  useEffect(() => {
-    if (leftPath) refreshLeft(leftPath);
-  }, [leftPath, leftShowHidden, refreshLeft]);
-
-  useEffect(() => {
-    if (rightPath) refreshRight(rightPath);
-  }, [rightPath, rightShowHidden, refreshRight]);
-
-  // Reset quick-jump buffer when changing panel or directory, and cleanup timer on unmount
-  useEffect(() => {
-    clearQuickSearch();
-  }, [activePane, leftPath, rightPath, clearQuickSearch]);
-
-  useEffect(() => {
-    return () => {
-      if (quickSearchTimerRef.current !== null) {
-        window.clearTimeout(quickSearchTimerRef.current);
-      }
-    };
-  }, []);
-
   const leftViewListing = useMemo<DirectoryListing | null>(() => {
     if (!leftListing) return null;
     return {
@@ -559,19 +999,44 @@ export const App: React.FC = () => {
     };
   }, [rightListing, rightSort, calculatedSizes]);
 
+  const setActiveTabIndex = useCallback(
+    (pane: 'left' | 'right', nextOrUpdater: number | ((prev: number) => number)) => {
+      const tabId = pane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      if (!tabId) return;
+      updateTab(pane, tabId, (t) => {
+        const nextIdx =
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(t.selectedIndex) : nextOrUpdater;
+        return { ...t, selectedIndex: nextIdx };
+      });
+    },
+    [updateTab]
+  );
+
+  const setActiveTabSelected = useCallback(
+    (pane: 'left' | 'right', nextSet: Set<string>) => {
+      const tabId = pane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      if (!tabId) return;
+      updateTab(pane, tabId, (t) => ({ ...t, selectedPaths: nextSet }));
+    },
+    [updateTab]
+  );
+
   const handleSortChange = useCallback(
     (pane: 'left' | 'right', field: SortField) => {
       clearQuickSearch();
       const isLeft = pane === 'left';
-      const prevSort = isLeft ? leftSort : rightSort;
+      const tabId = isLeft ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      const tab = (isLeft ? leftTabsRef.current : rightTabsRef.current).find((t) => t.id === tabId);
+      if (!tab) return;
+
       const viewListing = isLeft ? leftViewListing : rightViewListing;
-      const rawListing = isLeft ? leftListing : rightListing;
-      const curIdx = isLeft ? leftIndex : rightIndex;
+      const rawListing = tab.listing;
+      const curIdx = tab.selectedIndex;
       const focusedEntry = viewListing?.entries[curIdx];
 
       const nextDirection =
-        prevSort.field === field
-          ? prevSort.direction === 'asc'
+        tab.sort.field === field
+          ? tab.sort.direction === 'asc'
             ? 'desc'
             : 'asc'
           : field === 'size' || field === 'modified'
@@ -580,42 +1045,25 @@ export const App: React.FC = () => {
 
       const nextSort: SortConfig = { field, direction: nextDirection };
 
-      if (isLeft) {
-        setLeftSort(nextSort);
+      updateTab(pane, tabId, (t) => {
+        let nextIdx = t.selectedIndex;
         if (rawListing && focusedEntry) {
           if (focusedEntry.name === '..') {
-            setLeftIndex(0);
+            nextIdx = 0;
           } else {
-            const reordered = sortDirectoryEntries(rawListing.entries, nextSort, calculatedSizes);
+            const reordered = sortDirectoryEntries(
+              rawListing.entries,
+              nextSort,
+              calculatedSizesRef.current
+            );
             const newIdx = reordered.findIndex((e) => e.path === focusedEntry.path);
-            if (newIdx >= 0) setLeftIndex(newIdx);
+            if (newIdx >= 0) nextIdx = newIdx;
           }
         }
-      } else {
-        setRightSort(nextSort);
-        if (rawListing && focusedEntry) {
-          if (focusedEntry.name === '..') {
-            setRightIndex(0);
-          } else {
-            const reordered = sortDirectoryEntries(rawListing.entries, nextSort, calculatedSizes);
-            const newIdx = reordered.findIndex((e) => e.path === focusedEntry.path);
-            if (newIdx >= 0) setRightIndex(newIdx);
-          }
-        }
-      }
+        return { ...t, sort: nextSort, selectedIndex: nextIdx };
+      });
     },
-    [
-      clearQuickSearch,
-      leftSort,
-      rightSort,
-      leftViewListing,
-      rightViewListing,
-      leftListing,
-      rightListing,
-      leftIndex,
-      rightIndex,
-      calculatedSizes,
-    ]
+    [clearQuickSearch, leftViewListing, rightViewListing, updateTab]
   );
 
   const activeListing = activePane === 'left' ? leftViewListing : rightViewListing;
@@ -628,7 +1076,7 @@ export const App: React.FC = () => {
   const handleToggleMark = (entry: FileEntry, advanceCursor = true) => {
     if (entry.name === '..') return;
     const isLeft = activePane === 'left';
-    const currentSet = isLeft ? new Set(leftSelected) : new Set(rightSelected);
+    const currentSet = new Set(isLeft ? leftSelected : rightSelected);
 
     const isAdding = !currentSet.has(entry.path);
     if (isAdding) {
@@ -638,45 +1086,146 @@ export const App: React.FC = () => {
       currentSet.delete(entry.path);
     }
 
-    if (isLeft) {
-      setLeftSelected(currentSet);
-      if (advanceCursor && leftViewListing && leftIndex < leftViewListing.entries.length - 1) {
-        setLeftIndex(leftIndex + 1);
-      }
-    } else {
-      setRightSelected(currentSet);
-      if (advanceCursor && rightViewListing && rightIndex < rightViewListing.entries.length - 1) {
-        setRightIndex(rightIndex + 1);
+    setActiveTabSelected(activePane, currentSet);
+    if (advanceCursor) {
+      const len = (isLeft ? leftViewListing?.entries.length : rightViewListing?.entries.length) || 0;
+      const curIdx = isLeft ? leftIndex : rightIndex;
+      if (curIdx < len - 1) {
+        setActiveTabIndex(activePane, curIdx + 1);
       }
     }
   };
 
-  // Navigate to an arbitrary path on a pane (e.g. from Menu, Volume selector, SiteManager)
-  const navigatePaneTo = (pane: 'left' | 'right', destinationPath: string, focus?: PendingFocus) => {
-    pendingFocusRef.current[pane] = focus || { resetToTop: true };
-    if (pane === 'left') {
-      setLeftSelected(new Set());
-      if (leftPath === destinationPath) {
-        refreshLeft(destinationPath);
+  // Navigate active tab of a pane to an arbitrary path
+  const navigatePaneTo = useCallback(
+    (pane: 'left' | 'right', destinationPath: string, focus?: PendingFocus) => {
+      const tabId = pane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      if (!tabId) return;
+      const tab = (pane === 'left' ? leftTabsRef.current : rightTabsRef.current).find(
+        (t) => t.id === tabId
+      );
+      pendingFocusRef.current[tabId] = focus || { resetToTop: true };
+      updateTab(pane, tabId, (t) => ({
+        ...t,
+        path: destinationPath,
+        selectedPaths: new Set(),
+      }));
+      refreshTab(pane, tabId, destinationPath, tab?.showHidden ?? false);
+    },
+    [updateTab, refreshTab]
+  );
+
+  // Tab management handlers
+  const handleAddTab = useCallback(
+    (pane: 'left' | 'right' = activePane, customPath?: string) => {
+      clearQuickSearch();
+      const tabs = pane === 'left' ? leftTabsRef.current : rightTabsRef.current;
+      const currentTabId =
+        pane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      const currentTab = tabs.find((t) => t.id === currentTabId) || tabs[0];
+      const basePath = customPath || currentTab?.path || homeDirRef.current || '/';
+      const newTabId = `${pane}-tab-${++tabSeqRef.current}`;
+
+      const newTab: PanelTab = {
+        id: newTabId,
+        path: basePath,
+        listing: null,
+        selectedIndex: 0,
+        selectedPaths: new Set(),
+        showHidden: currentTab?.showHidden ?? false,
+        sort: currentTab?.sort ? { ...currentTab.sort } : { field: 'name', direction: 'asc' },
+        loading: true,
+      };
+
+      pendingFocusRef.current[newTabId] = { resetToTop: true };
+
+      if (pane === 'left') {
+        setLeftTabs((prev) => [...prev, newTab]);
+        setActiveLeftTabId(newTabId);
+        activeLeftTabIdRef.current = newTabId;
       } else {
-        setLeftPath(destinationPath);
+        setRightTabs((prev) => [...prev, newTab]);
+        setActiveRightTabId(newTabId);
+        activeRightTabIdRef.current = newTabId;
       }
-    } else {
-      setRightSelected(new Set());
-      if (rightPath === destinationPath) {
-        refreshRight(destinationPath);
+
+      refreshTab(pane, newTabId, basePath, newTab.showHidden);
+    },
+    [activePane, clearQuickSearch, refreshTab]
+  );
+
+  const handleCloseTab = useCallback(
+    (pane: 'left' | 'right' = activePane, targetTabId?: string) => {
+      clearQuickSearch();
+      const tabs = pane === 'left' ? leftTabsRef.current : rightTabsRef.current;
+      if (tabs.length <= 1) return;
+
+      const curActiveId =
+        pane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      const idToClose = targetTabId || curActiveId;
+      const idx = tabs.findIndex((t) => t.id === idToClose);
+      if (idx < 0) return;
+
+      const remaining = tabs.filter((t) => t.id !== idToClose);
+      if (pane === 'left') {
+        setLeftTabs(remaining);
+        if (idToClose === curActiveId) {
+          const nextTab = remaining[Math.min(idx, remaining.length - 1)];
+          setActiveLeftTabId(nextTab.id);
+          activeLeftTabIdRef.current = nextTab.id;
+        }
       } else {
-        setRightPath(destinationPath);
+        setRightTabs(remaining);
+        if (idToClose === curActiveId) {
+          const nextTab = remaining[Math.min(idx, remaining.length - 1)];
+          setActiveRightTabId(nextTab.id);
+          activeRightTabIdRef.current = nextTab.id;
+        }
       }
-    }
-  };
+    },
+    [activePane, clearQuickSearch]
+  );
+
+  const handleSelectTab = useCallback(
+    (pane: 'left' | 'right', tabId: string) => {
+      clearQuickSearch();
+      const tabs = pane === 'left' ? leftTabsRef.current : rightTabsRef.current;
+      const chosen = tabs.find((t) => t.id === tabId);
+      if (!chosen) return;
+
+      if (pane === 'left') {
+        setActiveLeftTabId(tabId);
+        activeLeftTabIdRef.current = tabId;
+      } else {
+        setActiveRightTabId(tabId);
+        activeRightTabIdRef.current = tabId;
+      }
+
+      if (!chosen.listing || !isRemoteOrArchivePath(chosen.path)) {
+        refreshTab(pane, tabId, chosen.path, chosen.showHidden, { silent: Boolean(chosen.listing) });
+      }
+    },
+    [clearQuickSearch, refreshTab]
+  );
+
+  const handleCycleTab = useCallback(
+    (pane: 'left' | 'right' = activePane, delta: 1 | -1) => {
+      const tabs = pane === 'left' ? leftTabsRef.current : rightTabsRef.current;
+      if (tabs.length <= 1) return;
+      const curId = pane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+      const curIdx = tabs.findIndex((t) => t.id === curId);
+      const nextIdx = (curIdx + delta + tabs.length) % tabs.length;
+      handleSelectTab(pane, tabs[nextIdx].id);
+    },
+    [activePane, handleSelectTab]
+  );
 
   // Navigate on Enter / Double-Click / Backspace
   const handleEnter = async (entry: FileEntry) => {
     if (entry.name === '..') {
-      // Going UP one directory level -> focus the directory (or archive) we just exited!
       const effectiveCurrent =
-        (activePane === 'left' ? leftListing?.path || leftPath : rightListing?.path || rightPath) || '';
+        (activePane === 'left' ? leftListing?.path || leftPath : rightListing?.path || rightPath) ||
+        '';
       const exited = getExitedChildInfo(effectiveCurrent);
       navigatePaneTo(activePane, entry.path, {
         targetPath: exited.targetPath,
@@ -713,33 +1262,53 @@ export const App: React.FC = () => {
     setMenuOpen(true);
   };
 
-  // F3 View
-  const handleF3View = async () => {
-    if (!currentItem || currentItem.name === '..' || currentItem.is_dir) return;
+  // F3 View (supports huge multi-GB files via windowed chunks & HTTP 206 media streaming)
+  const openF3ForPath = useCallback(async (targetPath: string) => {
+    setSpacePreviewOpen(false);
+    setHoverPreview(null);
     setViewState({ open: true, preview: null, loading: true });
     try {
-      const preview = await api.readFilePreview(currentItem.path, false);
+      const preview = await api.readFilePreview(targetPath, false, 0);
       setViewState({ open: true, preview, loading: false });
     } catch (err: any) {
       alert(`Cannot preview file: ${err}`);
       setViewState({ open: false, preview: null, loading: false });
     }
+  }, []);
+
+  const handleF3View = async () => {
+    if (!currentItem || currentItem.name === '..' || currentItem.is_dir) return;
+    await openF3ForPath(currentItem.path);
   };
 
-  // F4 Edit
-  const handleF4Edit = async () => {
-    if (!currentItem || currentItem.name === '..' || currentItem.is_dir) return;
+  // F4 Edit (with truncation guard for large files)
+  const openF4ForPath = useCallback(async (targetPath: string, displayName?: string) => {
     try {
-      const preview = await api.readFilePreview(currentItem.path, false);
+      const preview = await api.readFilePreview(targetPath, false, 0);
+      if (preview.is_truncated) {
+        setErrorAlert({
+          open: true,
+          title: 'FILE TROPPO GRANDE PER EDIT (F4)',
+          message: `Il file "${preview.filename}" (${(preview.size / (1024 * 1024)).toFixed(
+            2
+          )} MB) supera il limite di modifica diretta in memoria.\nUsa F3 (View) per consultarlo rapidamente o aprilo in un editor esterno.`,
+        });
+        return;
+      }
       setEditState({
         open: true,
-        filename: currentItem.name,
-        path: currentItem.path,
+        filename: displayName || preview.filename,
+        path: targetPath,
         content: preview.text_content || '',
       });
     } catch (err: any) {
       alert(`Cannot open editor: ${err}`);
     }
+  }, []);
+
+  const handleF4Edit = async () => {
+    if (!currentItem || currentItem.name === '..' || currentItem.is_dir) return;
+    await openF4ForPath(currentItem.path, currentItem.name);
   };
 
   // Collect items for Copy/Move/Delete/Archive
@@ -804,7 +1373,8 @@ export const App: React.FC = () => {
   };
 
   // F9 Connect
-  const handleF9Connect = () => {
+  const handleF9Connect = (targetPane?: 'left' | 'right') => {
+    setSiteManagerTargetPane(targetPane ?? null);
     setSiteManagerOpen(true);
   };
 
@@ -834,8 +1404,9 @@ export const App: React.FC = () => {
   // Duplicate File / Folder Modal (Local or FTP/FTPS/SFTP)
   const handleOpenDuplicate = () => {
     if (!activeListing) return;
-    const curPath = activeListing.display_path || (activePane === 'left' ? leftPath : rightPath);
-    if ((activePane === 'left' ? leftPath : rightPath).startsWith('archive://')) {
+    const curRawPath = activePane === 'left' ? leftPath : rightPath;
+    const curDisplayPath = activeListing.display_path || curRawPath;
+    if (curRawPath.startsWith('archive://')) {
       setErrorAlert({
         open: true,
         title: 'ARCHIVE READ-ONLY',
@@ -859,7 +1430,7 @@ export const App: React.FC = () => {
     setDuplicateState({
       open: true,
       items: itemsToDup,
-      currentDir: curPath,
+      currentDir: curDisplayPath,
     });
   };
 
@@ -869,27 +1440,23 @@ export const App: React.FC = () => {
     const validEntries = activeListing.entries.filter((e) => e.name !== '..');
     const all = new Set(validEntries.map((e) => e.path));
     validEntries.forEach((e) => triggerSizeCalculation(e));
-    if (activePane === 'left') setLeftSelected(all);
-    else setRightSelected(all);
+    setActiveTabSelected(activePane, all);
   };
 
   const handleInvertSelect = () => {
     if (!activeListing) return;
-    const current = activePane === 'left' ? leftSelected : rightSelected;
     const inverted = new Set<string>();
     for (const e of activeListing.entries) {
-      if (e.name !== '..' && !current.has(e.path)) {
+      if (e.name !== '..' && !activeSelected.has(e.path)) {
         inverted.add(e.path);
         triggerSizeCalculation(e);
       }
     }
-    if (activePane === 'left') setLeftSelected(inverted);
-    else setRightSelected(inverted);
+    setActiveTabSelected(activePane, inverted);
   };
 
   const handleClearSelect = () => {
-    if (activePane === 'left') setLeftSelected(new Set());
-    else setRightSelected(new Set());
+    setActiveTabSelected(activePane, new Set());
   };
 
   // Numpad '*' selects all items in the active panel (or clears if all are already selected)
@@ -897,8 +1464,7 @@ export const App: React.FC = () => {
     if (!activeListing) return;
     const validEntries = activeListing.entries.filter((e) => e.name !== '..');
     if (validEntries.length === 0) return;
-    const currentSet = activePane === 'left' ? leftSelected : rightSelected;
-    const allAlreadySelected = validEntries.every((e) => currentSet.has(e.path));
+    const allAlreadySelected = validEntries.every((e) => activeSelected.has(e.path));
     if (allAlreadySelected) {
       handleClearSelect();
     } else {
@@ -906,31 +1472,119 @@ export const App: React.FC = () => {
     }
   };
 
-  // Toggle Hidden
+  // Toggle Hidden per active tab
   const handleToggleHidden = () => {
-    if (activePane === 'left') setLeftShowHidden(!leftShowHidden);
-    else setRightShowHidden(!rightShowHidden);
+    const isLeft = activePane === 'left';
+    const tabId = isLeft ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+    const tab = (isLeft ? leftTabsRef.current : rightTabsRef.current).find((t) => t.id === tabId);
+    if (!tab) return;
+    const nextHidden = !tab.showHidden;
+    updateTab(activePane, tabId, (t) => ({ ...t, showHidden: nextHidden }));
+    refreshTab(activePane, tabId, tab.path, nextHidden);
+  };
+
+  // Manual Refresh handlers
+  const handleRefreshActive = (both = false) => {
+    refreshVolumes();
+    if (both) {
+      refreshBoth();
+    } else if (activePane === 'left') {
+      refreshLeft();
+    } else {
+      refreshRight();
+    }
+  };
+
+  const dispatchShortcutAction = (action: ShortcutActionId) => {
+    clearQuickSearch();
+    switch (action) {
+      case 'sourceLeft':
+        setSourceSelectorState({ open: true, targetPane: 'left' });
+        break;
+      case 'sourceRight':
+        setSourceSelectorState({ open: true, targetPane: 'right' });
+        break;
+      case 'refreshActive':
+        handleRefreshActive(false);
+        break;
+      case 'refreshBoth':
+        handleRefreshActive(true);
+        break;
+      case 'newTab':
+        handleAddTab(activePane);
+        break;
+      case 'closeTab':
+        handleCloseTab(activePane);
+        break;
+      case 'nextTab':
+        handleCycleTab(activePane, 1);
+        break;
+      case 'prevTab':
+        handleCycleTab(activePane, -1);
+        break;
+      case 'switchPane':
+        setActivePane((prev) => (prev === 'left' ? 'right' : 'left'));
+        break;
+      case 'toggleHidden':
+        handleToggleHidden();
+        break;
+      case 'openSettings':
+        setSettingsState({ open: true, section: 'shortcuts' });
+        break;
+      case 'duplicate':
+        handleOpenDuplicate();
+        break;
+      case 'packArchive':
+        handleOpenPackArchive();
+        break;
+      case 'selectAll':
+        handleSelectAll();
+        break;
+      case 'invertSelect':
+        handleInvertSelect();
+        break;
+      case 'clearSelect':
+        handleClearSelect();
+        break;
+      case 'f1Help':
+        handleF1Help();
+        break;
+      case 'f2Menu':
+        handleF2Menu();
+        break;
+      case 'f3View':
+        handleF3View();
+        break;
+      case 'f4Edit':
+        handleF4Edit();
+        break;
+      case 'f5Copy':
+        handleF5Copy();
+        break;
+      case 'f6Move':
+        handleF6Move();
+        break;
+      case 'f7MkDir':
+        handleF7MkDir();
+        break;
+      case 'f8Delete':
+        handleF8Delete();
+        break;
+      case 'f9Connect':
+        handleF9Connect();
+        break;
+      case 'f10Quit':
+        handleF10Quit();
+        break;
+    }
   };
 
   // Master Global Keyboard Listener
   useEffect(() => {
-    const anyModalOpen =
-      helpOpen ||
-      menuOpen ||
-      siteManagerOpen ||
-      themeOpen ||
-      viewState.open ||
-      editState.open ||
-      mkdirOpen ||
-      deleteState.open ||
-      copyMoveState.open ||
-      duplicateState.open ||
-      archiveState.open ||
-      errorAlert.open;
-
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      const isInput = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT';
+      const isInput =
+        target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT';
 
       // Allow ESC or Enter to close error dialog
       if (errorAlert.open && (e.key === 'Escape' || e.key === 'Enter')) {
@@ -939,23 +1593,22 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Cmd + , to open Theme / Color Editor
-      if (e.metaKey && e.key === ',') {
-        e.preventDefault();
-        setThemeOpen(true);
+      // When Settings or SourceSelector modal is open, they manage their own Escape/keyboard events
+      if (settingsState.open || sourceSelectorState.open) {
         return;
       }
 
-      // Allow ESC to close modals even in inputs, or clear quick-jump buffer
+      // ESC closes open modals, Finder Quick Look preview, or clears quick-jump buffer
       if (e.key === 'Escape') {
+        if (!anyModalOpen && (spacePreviewOpen || hoverPreview)) {
+          e.preventDefault();
+          setSpacePreviewOpen(false);
+          setHoverPreview(null);
+          return;
+        }
         if (!anyModalOpen && quickSearch.query) {
           e.preventDefault();
           clearQuickSearch();
-          return;
-        }
-        if (themeOpen) {
-          applyThemeToDocument(themeColors);
-          setThemeOpen(false);
           return;
         }
         if (helpOpen) setHelpOpen(false);
@@ -970,28 +1623,47 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Cmd + . (or Ctrl + H) to toggle hidden files
-      if ((e.metaKey && e.key === '.') || (e.ctrlKey && (e.key === 'h' || e.key === 'H'))) {
+      // Open Settings (Cmd+, or customized shortcut) even from non-modal inputs if matching
+      const pressed = eventToShortcut(e);
+      if (pressed && shortcuts.openSettings && pressed === shortcuts.openSettings && !anyModalOpen) {
         e.preventDefault();
-        handleToggleHidden();
+        dispatchShortcutAction('openSettings');
         return;
+      }
+
+      // Toggle Hidden Files shortcut fallback (Cmd+. / Ctrl+H)
+      if (
+        !anyModalOpen &&
+        ((e.metaKey && e.key === '.') || (e.ctrlKey && (e.key === 'h' || e.key === 'H')))
+      ) {
+        if (!shortcuts.toggleHidden || pressed === shortcuts.toggleHidden || e.ctrlKey) {
+          e.preventDefault();
+          handleToggleHidden();
+          return;
+        }
       }
 
       // Don't hijack panel navigation keys when a modal is open or an input is focused
       if (isInput || anyModalOpen) return;
 
-      // Cmd + D (or Ctrl + D or Shift + F5) -> Duplicate selected file/folder (Local or FTP/SFTP)
-      if (
-        ((e.metaKey || e.ctrlKey) && (e.key === 'd' || e.key === 'D')) ||
-        (e.shiftKey && e.key === 'F5')
-      ) {
+      // 1. Check user-configurable shortcuts map
+      if (pressed) {
+        const matchedAction = findActionByShortcut(shortcuts, pressed);
+        if (matchedAction) {
+          e.preventDefault();
+          dispatchShortcutAction(matchedAction);
+          return;
+        }
+      }
+
+      // 2. Keep built-in secondary aliases working unless explicitly overridden above
+      if (e.shiftKey && e.key === 'F5') {
         e.preventDefault();
         clearQuickSearch();
         handleOpenDuplicate();
         return;
       }
 
-      // Numpad '*' (or '*') -> Select all files/items in active panel
       if (
         e.code === 'NumpadMultiply' ||
         (e.key === '*' && !e.metaKey && !e.ctrlKey && !e.altKey)
@@ -1002,7 +1674,6 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Cmd + A -> Select all files/items in active panel
       if ((e.metaKey || e.ctrlKey) && (e.key === 'a' || e.key === 'A')) {
         e.preventDefault();
         clearQuickSearch();
@@ -1010,11 +1681,28 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Tab switches active panel
-      if (e.key === 'Tab') {
+      // Shift + Arrow keys -> Mark / unmark selection & calculate directory size!
+      if (
+        e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight')
+      ) {
         e.preventDefault();
         clearQuickSearch();
-        setActivePane((prev) => (prev === 'left' ? 'right' : 'left'));
+        const maxIdx = (activeListing?.entries.length || 1) - 1;
+        if (currentItem && currentItem.name !== '..') {
+          handleToggleMark(currentItem, false);
+        }
+        if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+          setActiveTabIndex(activePane, (prev) => Math.max(0, prev - 1));
+        } else {
+          setActiveTabIndex(activePane, (prev) => Math.min(maxIdx, prev + 1));
+        }
         return;
       }
 
@@ -1022,11 +1710,7 @@ export const App: React.FC = () => {
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         clearQuickSearch();
-        if (activePane === 'left') {
-          setLeftIndex((prev) => Math.max(0, prev - 1));
-        } else {
-          setRightIndex((prev) => Math.max(0, prev - 1));
-        }
+        setActiveTabIndex(activePane, (prev) => Math.max(0, prev - 1));
         return;
       }
 
@@ -1034,22 +1718,14 @@ export const App: React.FC = () => {
         e.preventDefault();
         clearQuickSearch();
         const maxIdx = (activeListing?.entries.length || 1) - 1;
-        if (activePane === 'left') {
-          setLeftIndex((prev) => Math.min(maxIdx, prev + 1));
-        } else {
-          setRightIndex((prev) => Math.min(maxIdx, prev + 1));
-        }
+        setActiveTabIndex(activePane, (prev) => Math.min(maxIdx, prev + 1));
         return;
       }
 
       if (e.key === 'PageUp') {
         e.preventDefault();
         clearQuickSearch();
-        if (activePane === 'left') {
-          setLeftIndex((prev) => Math.max(0, prev - 10));
-        } else {
-          setRightIndex((prev) => Math.max(0, prev - 10));
-        }
+        setActiveTabIndex(activePane, (prev) => Math.max(0, prev - 10));
         return;
       }
 
@@ -1057,19 +1733,14 @@ export const App: React.FC = () => {
         e.preventDefault();
         clearQuickSearch();
         const maxIdx = (activeListing?.entries.length || 1) - 1;
-        if (activePane === 'left') {
-          setLeftIndex((prev) => Math.min(maxIdx, prev + 10));
-        } else {
-          setRightIndex((prev) => Math.min(maxIdx, prev + 10));
-        }
+        setActiveTabIndex(activePane, (prev) => Math.min(maxIdx, prev + 10));
         return;
       }
 
       if (e.key === 'Home') {
         e.preventDefault();
         clearQuickSearch();
-        if (activePane === 'left') setLeftIndex(0);
-        else setRightIndex(0);
+        setActiveTabIndex(activePane, 0);
         return;
       }
 
@@ -1077,37 +1748,40 @@ export const App: React.FC = () => {
         e.preventDefault();
         clearQuickSearch();
         const maxIdx = (activeListing?.entries.length || 1) - 1;
-        if (activePane === 'left') setLeftIndex(maxIdx);
-        else setRightIndex(maxIdx);
+        setActiveTabIndex(activePane, maxIdx);
         return;
       }
 
-      // Mark file/dir with Space or Insert -> also calculates directory/item size!
-      // (If actively typing a quick-jump prefix and an item continues with a space, extend the search instead)
-      if (e.key === ' ' || e.key === 'Insert') {
+      // Insert still marks item; Spacebar toggles macOS Finder Quick Look Preview on opposite panel!
+      if (e.key === 'Insert') {
         e.preventDefault();
-        if (e.key === ' ' && quickSearch.query.length > 0) {
+        if (currentItem && currentItem.name !== '..') {
+          handleToggleMark(currentItem, true);
+        }
+        return;
+      }
+
+      if (e.key === ' ') {
+        e.preventDefault();
+        if (quickSearch.query.length > 0) {
           const entries = activeListing?.entries || [];
           const candidateWithSpace = quickSearch.query + ' ';
           const { matchIndex } = resolveQuickJump(entries, candidateWithSpace, activeIndex);
           if (matchIndex >= 0) {
             setQuickSearch({ query: candidateWithSpace, matched: true });
             scheduleQuickSearchReset();
-            if (activePane === 'left') setLeftIndex(matchIndex);
-            else setRightIndex(matchIndex);
+            setActiveTabIndex(activePane, matchIndex);
             return;
           }
           clearQuickSearch();
         }
-        if (currentItem) {
-          if (currentItem.name !== '..') {
-            handleToggleMark(currentItem, true);
-          } else {
-            // Even on '..', advance cursor like classic NC
-            const maxIdx = (activeListing?.entries.length || 1) - 1;
-            if (activePane === 'left') setLeftIndex((prev) => Math.min(maxIdx, prev + 1));
-            else setRightIndex((prev) => Math.min(maxIdx, prev + 1));
+        if (currentItem && currentItem.name !== '..') {
+          if (!spacePreviewOpen && currentItem.is_dir) {
+            triggerSizeCalculation(currentItem);
           }
+          setSpacePreviewOpen((prev) => !prev);
+        } else {
+          setSpacePreviewOpen(false);
         }
         return;
       }
@@ -1135,8 +1809,7 @@ export const App: React.FC = () => {
             setQuickSearch({ query: effectiveQuery, matched: matchIndex >= 0 });
             scheduleQuickSearchReset();
             if (matchIndex >= 0) {
-              if (activePane === 'left') setLeftIndex(matchIndex);
-              else setRightIndex(matchIndex);
+              setActiveTabIndex(activePane, matchIndex);
             }
           }
           return;
@@ -1147,18 +1820,6 @@ export const App: React.FC = () => {
         }
         return;
       }
-
-      // Function keys (standard F1-F12 or macOS Fn+F1-F12)
-      if (e.key === 'F1') { e.preventDefault(); clearQuickSearch(); handleF1Help(); return; }
-      else if (e.key === 'F2') { e.preventDefault(); clearQuickSearch(); handleF2Menu(); return; }
-      else if (e.key === 'F3') { e.preventDefault(); clearQuickSearch(); handleF3View(); return; }
-      else if (e.key === 'F4') { e.preventDefault(); clearQuickSearch(); handleF4Edit(); return; }
-      else if (e.key === 'F5') { e.preventDefault(); clearQuickSearch(); handleF5Copy(); return; }
-      else if (e.key === 'F6') { e.preventDefault(); clearQuickSearch(); handleF6Move(); return; }
-      else if (e.key === 'F7') { e.preventDefault(); clearQuickSearch(); handleF7MkDir(); return; }
-      else if (e.key === 'F8') { e.preventDefault(); clearQuickSearch(); handleF8Delete(); return; }
-      else if (e.key === 'F9') { e.preventDefault(); clearQuickSearch(); handleF9Connect(); return; }
-      else if (e.key === 'F10') { e.preventDefault(); clearQuickSearch(); handleF10Quit(); return; }
 
       // Type-ahead Quick Jump: printable characters jump directly to matching entry prefix
       if (
@@ -1175,42 +1836,107 @@ export const App: React.FC = () => {
         setQuickSearch({ query: effectiveQuery, matched: matchIndex >= 0 });
         scheduleQuickSearchReset();
         if (matchIndex >= 0) {
-          if (activePane === 'left') setLeftIndex(matchIndex);
-          else setRightIndex(matchIndex);
+          setActiveTabIndex(activePane, matchIndex);
         }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    activePane,
-    activeListing,
-    activeIndex,
-    currentItem,
-    quickSearch,
-    clearQuickSearch,
-    scheduleQuickSearchReset,
-    helpOpen,
-    menuOpen,
-    siteManagerOpen,
-    themeOpen,
-    themeColors,
-    viewState.open,
-    editState.open,
-    mkdirOpen,
-    deleteState.open,
-    copyMoveState.open,
-    duplicateState.open,
-    archiveState.open,
-    errorAlert.open,
-    leftShowHidden,
-    rightShowHidden,
-    leftSelected,
-    rightSelected,
-  ]);
+  });
 
   const activePath = activePane === 'left' ? leftPath : rightPath;
+
+  // Listen to native macOS Context Menu callbacks
+  const nativeActionHandlerRef = useRef<(payload: { action: string; path: string }) => void>(
+    () => {}
+  );
+  nativeActionHandlerRef.current = (payload) => {
+    const { action, path } = payload;
+    const baseName = path.replace(/\/+$/, '').split('/').pop() || path;
+    switch (action) {
+      case 'refresh':
+        refreshBoth();
+        break;
+      case 'open_dir':
+        navigatePaneTo(activePane, path, { resetToTop: true });
+        break;
+      case 'quicklook':
+        setSpacePreviewOpen(true);
+        break;
+      case 'view':
+        openF3ForPath(path);
+        break;
+      case 'edit':
+        openF4ForPath(path, baseName);
+        break;
+      case 'copy':
+        setCopyMoveState({
+          open: true,
+          mode: 'copy',
+          sources: [path],
+          sourceNames: [baseName],
+          defaultDest: oppositePath,
+        });
+        break;
+      case 'move':
+        setCopyMoveState({
+          open: true,
+          mode: 'move',
+          sources: [path],
+          sourceNames: [baseName],
+          defaultDest: oppositePath,
+        });
+        break;
+      case 'duplicate':
+        handleOpenDuplicate();
+        break;
+      case 'delete':
+        setDeleteState({
+          open: true,
+          paths: [path],
+          names: [baseName],
+        });
+        break;
+    }
+  };
+
+  useEffect(() => {
+    let unlistenFn: (() => void) | undefined;
+    listen<{ action: string; path: string }>('native-context-action', (evt) => {
+      nativeActionHandlerRef.current(evt.payload);
+    })
+      .then((u) => {
+        unlistenFn = u;
+      })
+      .catch(console.warn);
+    return () => {
+      if (unlistenFn) unlistenFn();
+    };
+  }, []);
+
+  // Compute Finder Preview target for each panel (displayed on the OPPOSITE panel!)
+  const leftFinderPreview = useMemo<{ entry: FileEntry; pinned: boolean } | null>(() => {
+    if (anyModalOpen) return null;
+    if (spacePreviewOpen && activePane === 'right' && currentItem && currentItem.name !== '..') {
+      return { entry: currentItem, pinned: true };
+    }
+    if (hoverPreview?.sourcePane === 'right') {
+      return { entry: hoverPreview.entry, pinned: false };
+    }
+    return null;
+  }, [anyModalOpen, spacePreviewOpen, activePane, currentItem, hoverPreview]);
+
+  const rightFinderPreview = useMemo<{ entry: FileEntry; pinned: boolean } | null>(() => {
+    if (anyModalOpen) return null;
+    if (spacePreviewOpen && activePane === 'left' && currentItem && currentItem.name !== '..') {
+      return { entry: currentItem, pinned: true };
+    }
+    if (hoverPreview?.sourcePane === 'left') {
+      return { entry: hoverPreview.entry, pinned: false };
+    }
+    return null;
+  }, [anyModalOpen, spacePreviewOpen, activePane, currentItem, hoverPreview]);
 
   return (
     <div className="w-screen h-screen flex flex-col bg-nc-black text-nc-white font-mono select-none overflow-hidden">
@@ -1219,9 +1945,15 @@ export const App: React.FC = () => {
         volumes={volumes}
         currentVolume={activeListing?.path || activePath}
         showHidden={activePane === 'left' ? leftShowHidden : rightShowHidden}
+        refreshShortcutLabel={formatShortcutForDisplay(shortcuts.refreshActive)}
+        settingsShortcutLabel={formatShortcutForDisplay(shortcuts.openSettings)}
+        duplicateShortcutLabel={formatShortcutForDisplay(shortcuts.duplicate)}
+        hiddenShortcutLabel={formatShortcutForDisplay(shortcuts.toggleHidden)}
         onToggleHidden={handleToggleHidden}
         onOpenMenu={handleF2Menu}
-        onOpenTheme={() => setThemeOpen(true)}
+        onOpenTheme={() => setSettingsState({ open: true, section: 'colors' })}
+        onOpenShortcuts={() => setSettingsState({ open: true, section: 'shortcuts' })}
+        onRefreshActive={handleRefreshActive}
         onDuplicate={handleOpenDuplicate}
         onRefreshVolumes={refreshVolumes}
         onSelectVolume={(mount) => {
@@ -1229,7 +1961,7 @@ export const App: React.FC = () => {
         }}
       />
 
-      {/* Dual Panel Workspace */}
+      {/* Dual Panel Workspace with Multi-Tab Support */}
       <div className="flex-1 flex p-1 space-x-1 overflow-hidden min-h-0">
         <FilePanel
           panelId="left"
@@ -1241,10 +1973,37 @@ export const App: React.FC = () => {
           calculatingPaths={calculatingPaths}
           sortConfig={leftSort}
           quickSearch={activePane === 'left' ? quickSearch : null}
+          tabs={leftTabs}
+          activeTabId={activeLeftTabId}
+          isRefreshing={Boolean(activeLeftTab?.loading)}
+          newTabShortcutLabel={formatShortcutForDisplay(shortcuts.newTab)}
+          refreshShortcutLabel={formatShortcutForDisplay(shortcuts.refreshActive)}
+          sourceShortcutLabel={formatShortcutForDisplay(shortcuts.sourceLeft)}
+          finderPreview={leftFinderPreview}
+          onHoverEntry={(en) => handleHoverEntry('left', en)}
+          onContextMenuEntry={(en) => api.showContextMenu(en.path).catch(console.warn)}
+          onOverlayMouseEnter={handleOverlayMouseEnter}
+          onOverlayMouseLeave={handleOverlayMouseLeave}
+          onCloseFinderPreview={() => {
+            setSpacePreviewOpen(false);
+            setHoverPreview(null);
+          }}
+          onOpenF3FromPreview={(en) => openF3ForPath(en.path)}
+          onRefreshPanels={() => refreshBoth()}
+          onSelectTab={(tabId) => handleSelectTab('left', tabId)}
+          onAddTab={() => handleAddTab('left')}
+          onCloseTab={(tabId) => handleCloseTab('left', tabId)}
+          onRefresh={() => {
+            refreshVolumes();
+            refreshLeft();
+          }}
+          onOpenSourceSelector={() =>
+            setSourceSelectorState({ open: true, targetPane: 'left' })
+          }
           onSortChange={(field) => handleSortChange('left', field)}
           onSelectIndex={(idx) => {
             clearQuickSearch();
-            setLeftIndex(idx);
+            setActiveTabIndex('left', idx);
           }}
           onToggleMark={handleToggleMark}
           onEnter={handleEnter}
@@ -1262,10 +2021,37 @@ export const App: React.FC = () => {
           calculatingPaths={calculatingPaths}
           sortConfig={rightSort}
           quickSearch={activePane === 'right' ? quickSearch : null}
+          tabs={rightTabs}
+          activeTabId={activeRightTabId}
+          isRefreshing={Boolean(activeRightTab?.loading)}
+          newTabShortcutLabel={formatShortcutForDisplay(shortcuts.newTab)}
+          refreshShortcutLabel={formatShortcutForDisplay(shortcuts.refreshActive)}
+          sourceShortcutLabel={formatShortcutForDisplay(shortcuts.sourceRight)}
+          finderPreview={rightFinderPreview}
+          onHoverEntry={(en) => handleHoverEntry('right', en)}
+          onContextMenuEntry={(en) => api.showContextMenu(en.path).catch(console.warn)}
+          onOverlayMouseEnter={handleOverlayMouseEnter}
+          onOverlayMouseLeave={handleOverlayMouseLeave}
+          onCloseFinderPreview={() => {
+            setSpacePreviewOpen(false);
+            setHoverPreview(null);
+          }}
+          onOpenF3FromPreview={(en) => openF3ForPath(en.path)}
+          onRefreshPanels={() => refreshBoth()}
+          onSelectTab={(tabId) => handleSelectTab('right', tabId)}
+          onAddTab={() => handleAddTab('right')}
+          onCloseTab={(tabId) => handleCloseTab('right', tabId)}
+          onRefresh={() => {
+            refreshVolumes();
+            refreshRight();
+          }}
+          onOpenSourceSelector={() =>
+            setSourceSelectorState({ open: true, targetPane: 'right' })
+          }
           onSortChange={(field) => handleSortChange('right', field)}
           onSelectIndex={(idx) => {
             clearQuickSearch();
-            setRightIndex(idx);
+            setActiveTabIndex('right', idx);
           }}
           onToggleMark={handleToggleMark}
           onEnter={handleEnter}
@@ -1279,8 +2065,7 @@ export const App: React.FC = () => {
         currentPath={activePath}
         onExecute={async (cmd) => {
           const res = await api.executeShellCommand(activePath, cmd);
-          refreshLeft();
-          refreshRight();
+          await refreshBoth();
           return res;
         }}
       />
@@ -1295,12 +2080,12 @@ export const App: React.FC = () => {
         onF6={handleF6Move}
         onF7={handleF7MkDir}
         onF8={handleF8Delete}
-        onF9={handleF9Connect}
+        onF9={() => handleF9Connect()}
         onF10={handleF10Quit}
       />
 
       {/* Modals */}
-      {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
+      {helpOpen && <HelpModal shortcuts={shortcuts} onClose={() => setHelpOpen(false)} />}
 
       {menuOpen && (
         <MenuModal
@@ -1309,25 +2094,61 @@ export const App: React.FC = () => {
           onNavigate={(p) => {
             navigatePaneTo(activePane, p, { resetToTop: true });
           }}
+          onRefreshActive={() => handleRefreshActive(false)}
+          onRefreshBoth={() => handleRefreshActive(true)}
+          onNewTab={() => handleAddTab(activePane)}
+          onOpenSourceLeft={() => setSourceSelectorState({ open: true, targetPane: 'left' })}
+          onOpenSourceRight={() => setSourceSelectorState({ open: true, targetPane: 'right' })}
           onDuplicate={handleOpenDuplicate}
           onPackArchive={handleOpenPackArchive}
           onSelectAll={handleSelectAll}
           onInvertSelect={handleInvertSelect}
           onClearSelect={handleClearSelect}
-          onOpenSiteManager={handleF9Connect}
-          onOpenTheme={() => setThemeOpen(true)}
+          onOpenSiteManager={() => handleF9Connect()}
+          onOpenTheme={() => setSettingsState({ open: true, section: 'colors' })}
+          onOpenShortcuts={() => setSettingsState({ open: true, section: 'shortcuts' })}
           onClose={() => setMenuOpen(false)}
         />
       )}
 
-      {themeOpen && (
-        <ThemeModal
+      {sourceSelectorState.open && (
+        <SourceSelectorModal
+          initialTargetPane={sourceSelectorState.targetPane}
+          leftCurrentPath={leftPath}
+          rightCurrentPath={rightPath}
+          volumes={volumes}
+          homeDir={homeDir}
+          onSelectLocalPath={(pane, path) => {
+            setActivePane(pane);
+            navigatePaneTo(pane, path, { resetToTop: true });
+          }}
+          onConnectRemoteSite={(pane, mountUrl) => {
+            setActivePane(pane);
+            navigatePaneTo(pane, mountUrl, { resetToTop: true });
+          }}
+          onOpenSiteManager={(pane) => {
+            setActivePane(pane);
+            handleF9Connect(pane);
+          }}
+          onRefreshVolumes={refreshVolumes}
+          onClose={() => setSourceSelectorState((prev) => ({ ...prev, open: false }))}
+        />
+      )}
+
+      {settingsState.open && (
+        <SettingsModal
+          initialSection={settingsState.section}
           initialTheme={themeColors}
-          onSave={(newTheme) => {
+          initialShortcuts={shortcuts}
+          onSaveTheme={(newTheme) => {
             setThemeColors(newTheme);
             saveThemeToStorage(newTheme);
           }}
-          onClose={() => setThemeOpen(false)}
+          onSaveShortcuts={(newShortcuts) => {
+            setShortcuts(newShortcuts);
+            saveShortcutsToStorage(newShortcuts);
+          }}
+          onClose={() => setSettingsState((prev) => ({ ...prev, open: false }))}
         />
       )}
 
@@ -1345,8 +2166,7 @@ export const App: React.FC = () => {
           initialContent={editState.content}
           onSave={async (newContent) => {
             await api.saveFileContent(editState.path, newContent);
-            refreshLeft();
-            refreshRight();
+            await refreshBoth();
           }}
           onClose={() => setEditState({ open: false, filename: '', path: '', content: '' })}
         />
@@ -1360,12 +2180,12 @@ export const App: React.FC = () => {
           onConfirm={async (destDir, overwrite) => {
             if (copyMoveState.mode === 'copy') {
               await api.copyItems(copyMoveState.sources, destDir, overwrite);
+              handleClearSelect();
             } else {
               await api.moveItems(copyMoveState.sources, destDir, overwrite);
               handleClearSelect();
             }
-            refreshLeft();
-            refreshRight();
+            await refreshBoth();
           }}
           onClose={() => setCopyMoveState((prev) => ({ ...prev, open: false }))}
         />
@@ -1376,8 +2196,7 @@ export const App: React.FC = () => {
           currentDir={activePath}
           onCreate={async (dirName) => {
             await api.createDirectory(activePath, dirName);
-            refreshLeft();
-            refreshRight();
+            await refreshBoth();
           }}
           onClose={() => setMkdirOpen(false)}
         />
@@ -1389,8 +2208,7 @@ export const App: React.FC = () => {
           onConfirm={async (permanent) => {
             await api.deleteItems(deleteState.paths, permanent);
             handleClearSelect();
-            refreshLeft();
-            refreshRight();
+            await refreshBoth();
           }}
           onClose={() => setDeleteState({ open: false, paths: [], names: [] })}
         />
@@ -1399,9 +2217,15 @@ export const App: React.FC = () => {
       {siteManagerOpen && (
         <SiteManagerModal
           onConnect={(mountUrl) => {
-            navigatePaneTo(activePane, mountUrl, { resetToTop: true });
+            const target = siteManagerTargetPane || activePane;
+            setActivePane(target);
+            navigatePaneTo(target, mountUrl, { resetToTop: true });
+            setSiteManagerTargetPane(null);
           }}
-          onClose={() => setSiteManagerOpen(false)}
+          onClose={() => {
+            setSiteManagerTargetPane(null);
+            setSiteManagerOpen(false);
+          }}
         />
       )}
 
@@ -1415,13 +2239,14 @@ export const App: React.FC = () => {
               duplicateState.items.map((i) => i.path),
               newName
             );
-            if (createdNames.length > 0) {
-              pendingFocusRef.current[activePane] = {
+            const activeTabId =
+              activePane === 'left' ? activeLeftTabIdRef.current : activeRightTabIdRef.current;
+            if (createdNames.length > 0 && activeTabId) {
+              pendingFocusRef.current[activeTabId] = {
                 targetName: createdNames[createdNames.length - 1],
               };
             }
-            refreshLeft();
-            refreshRight();
+            await refreshBoth();
           }}
           onClose={() => setDuplicateState((prev) => ({ ...prev, open: false }))}
         />
@@ -1433,8 +2258,7 @@ export const App: React.FC = () => {
           currentDir={archiveState.currentDir}
           onConfirm={async (archivePath, archiveType) => {
             await api.createArchive(archiveState.sources, archivePath, archiveType);
-            refreshLeft();
-            refreshRight();
+            await refreshBoth();
           }}
           onClose={() => setArchiveState((prev) => ({ ...prev, open: false }))}
         />

@@ -46,9 +46,35 @@ export interface FilePreview {
   mime_type?: string;
   media_data_base64?: string;
   pdf_data_base64?: string;
+  stream_url?: string;
   text_content?: string;
   hex_lines: HexLine[];
   encoding: string;
+  offset: number;
+  chunk_size: number;
+  has_more: boolean;
+  is_truncated: boolean;
+}
+
+export interface FinderPreviewInfo {
+  path: string;
+  name: string;
+  kind_label: string;
+  size: number;
+  is_dir: boolean;
+  is_local: boolean;
+  created: string;
+  modified: string;
+  last_opened: string;
+  dimensions?: string;
+  duration?: string;
+  tags: string[];
+  thumbnail_url?: string;
+  stream_url?: string;
+  media_type?: string;
+  text_snippet?: string;
+  item_count?: number;
+  permissions: string;
 }
 
 export interface ShellOutput {
@@ -96,3 +122,14 @@ export interface SortConfig {
 }
 
 export type ActivePane = 'left' | 'right';
+
+export interface PanelTab {
+  id: string;
+  path: string;
+  listing: DirectoryListing | null;
+  selectedIndex: number;
+  selectedPaths: Set<string>;
+  showHidden: boolean;
+  sort: SortConfig;
+  loading?: boolean;
+}

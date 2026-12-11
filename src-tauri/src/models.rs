@@ -46,9 +46,36 @@ pub struct FilePreview {
     pub mime_type: Option<String>,
     pub media_data_base64: Option<String>,
     pub pdf_data_base64: Option<String>,
+    pub stream_url: Option<String>,
     pub text_content: Option<String>,
     pub hex_lines: Vec<HexLine>,
     pub encoding: String,
+    pub offset: u64,
+    pub chunk_size: usize,
+    pub has_more: bool,
+    pub is_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinderPreviewInfo {
+    pub path: String,
+    pub name: String,
+    pub kind_label: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub is_local: bool,
+    pub created: String,
+    pub modified: String,
+    pub last_opened: String,
+    pub dimensions: Option<String>,
+    pub duration: Option<String>,
+    pub tags: Vec<String>,
+    pub thumbnail_url: Option<String>,
+    pub stream_url: Option<String>,
+    pub media_type: Option<String>,
+    pub text_snippet: Option<String>,
+    pub item_count: Option<usize>,
+    pub permissions: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

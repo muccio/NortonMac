@@ -1,5 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
-import { DirectoryListing, FilePreview, ShellOutput, SiteConfig, VolumeInfo } from './types';
+import {
+  DirectoryListing,
+  FilePreview,
+  FinderPreviewInfo,
+  ShellOutput,
+  SiteConfig,
+  VolumeInfo,
+} from './types';
 
 export const api = {
   getHomeDirectory: async (): Promise<string> => {
@@ -14,8 +21,34 @@ export const api = {
     return await invoke('list_directory', { path, showHidden });
   },
 
-  readFilePreview: async (path: string, hexMode: boolean): Promise<FilePreview> => {
-    return await invoke('read_file_preview', { path, hexMode });
+  readFilePreview: async (
+    path: string,
+    hexMode: boolean,
+    offset?: number,
+    chunkLimit?: number
+  ): Promise<FilePreview> => {
+    return await invoke('read_file_preview', {
+      path,
+      hexMode,
+      offset: offset ?? null,
+      chunkLimit: chunkLimit ?? null,
+    });
+  },
+
+  getFinderPreview: async (path: string): Promise<FinderPreviewInfo> => {
+    return await invoke('get_finder_preview', { path });
+  },
+
+  showContextMenu: async (path: string): Promise<void> => {
+    return await invoke('show_context_menu', { path });
+  },
+
+  rotateImageFile: async (path: string, degrees: number): Promise<void> => {
+    return await invoke('rotate_image_file', { path, degrees });
+  },
+
+  setFinderTags: async (path: string, tags: string[]): Promise<void> => {
+    return await invoke('set_finder_tags', { path, tags });
   },
 
   saveFileContent: async (path: string, content: string): Promise<void> => {

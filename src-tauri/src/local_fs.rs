@@ -197,17 +197,112 @@ pub fn get_all_volumes() -> Vec<VolumeInfo> {
         });
     }
 
+    // 4. Discover macOS CloudStorage locations (Google Drive, OneDrive, Dropbox, MacDroid, etc.) & iCloud Drive
+    if let Some(home) = dirs::home_dir() {
+        let mut cloud_vols: Vec<VolumeInfo> = Vec::new();
+
+        // ~/Library/CloudStorage/* (FileProvider mounts used by Google Drive for Desktop, OneDrive, Dropbox, MacDroid)
+        let cloud_root = home.join("Library/CloudStorage");
+        if let Ok(entries) = fs::read_dir(&cloud_root) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                if !fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let mount_str = p.to_string_lossy().to_string();
+                if !seen_mounts.insert(mount_str.clone()) {
+                    continue;
+                }
+
+                let is_preserved = p.join(".drive_fs_ignore_preserved_domain").exists();
+                let display_name = if let Some(rest) = fname.strip_prefix("GoogleDrive-") {
+                    if is_preserved {
+                        format!("Google Drive ({} - archivio)", rest)
+                    } else {
+                        format!("Google Drive ({})", rest)
+                    }
+                } else if let Some(rest) = fname.strip_prefix("OneDrive-") {
+                    format!("OneDrive ({})", rest)
+                } else if let Some(rest) = fname.strip_prefix("MacDroid-") {
+                    format!("MacDroid ({})", rest)
+                } else {
+                    fname.clone()
+                };
+
+                let (total, avail) = statvfs_space(&p).unwrap_or((0, 0));
+                cloud_vols.push(VolumeInfo {
+                    name: display_name,
+                    mount_point: mount_str,
+                    total_space: total,
+                    available_space: avail,
+                    is_removable: false,
+                });
+            }
+        }
+
+        // iCloud Drive (~/Library/Mobile Documents/com~apple~CloudDocs)
+        let icloud_path = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+        if fs::metadata(&icloud_path).map(|m| m.is_dir()).unwrap_or(false) {
+            let mount_str = icloud_path.to_string_lossy().to_string();
+            if seen_mounts.insert(mount_str.clone()) {
+                let (total, avail) = statvfs_space(&icloud_path).unwrap_or((0, 0));
+                cloud_vols.push(VolumeInfo {
+                    name: "iCloud Drive".to_string(),
+                    mount_point: mount_str,
+                    total_space: total,
+                    available_space: avail,
+                    is_removable: false,
+                });
+            }
+        }
+
+        // Sort active Google Drive accounts first, archived ones after
+        cloud_vols.sort_by(|a, b| {
+            let a_arch = a.name.contains("- archivio)");
+            let b_arch = b.name.contains("- archivio)");
+            a_arch
+                .cmp(&b_arch)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        list.extend(cloud_vols);
+    }
+
     list
 }
 
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => out.push("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(c) => out.push(c),
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
 pub fn get_volume_for_path(path: &Path) -> (String, u64, u64) {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let clean = clean_lexical_path(path);
+    let canonical = path.canonicalize().unwrap_or_else(|_| clean.clone());
     let vols = get_all_volumes();
 
     let mut best_match: Option<&VolumeInfo> = None;
     for v in &vols {
         let mp = Path::new(&v.mount_point);
-        if canonical.starts_with(mp) {
+        if clean.starts_with(mp) || canonical.starts_with(mp) {
             if best_match.is_none() || v.mount_point.len() > best_match.unwrap().mount_point.len() {
                 best_match = Some(v);
             }
@@ -235,14 +330,21 @@ pub fn list_local_directory(path_str: &str, show_hidden: bool) -> Result<Directo
         requested_path
     };
 
-    let canonical_path = resolved_path.canonicalize().map_err(|e| format!("Failed to access {}: {}", path_str, e))?;
-    let path_str_clean = canonical_path.to_string_lossy().to_string();
-    let (volume_name, total_space, free_space) = get_volume_for_path(&canonical_path);
+    // Preserve logical symlink path (crucial for Google Drive shared-folder shortcuts under Il mio Drive!)
+    let display_dir = if fs::metadata(&resolved_path).map(|m| m.is_dir()).unwrap_or(false) {
+        clean_lexical_path(&resolved_path)
+    } else {
+        resolved_path
+            .canonicalize()
+            .map_err(|e| format!("Failed to access {}: {}", path_str, e))?
+    };
+    let path_str_clean = display_dir.to_string_lossy().to_string();
+    let (volume_name, total_space, free_space) = get_volume_for_path(&display_dir);
 
     let mut entries: Vec<FileEntry> = Vec::new();
 
     // Add parent directory ".." entry if not at root "/"
-    if let Some(parent) = canonical_path.parent() {
+    if let Some(parent) = display_dir.parent() {
         entries.push(FileEntry {
             name: "..".to_string(),
             path: parent.to_string_lossy().to_string(),
@@ -256,7 +358,7 @@ pub fn list_local_directory(path_str: &str, show_hidden: bool) -> Result<Directo
         });
     }
 
-    let read_dir = fs::read_dir(&canonical_path).map_err(|e| e.to_string())?;
+    let read_dir = fs::read_dir(&display_dir).map_err(|e| e.to_string())?;
 
     for item in read_dir {
         if let Ok(entry) = item {
@@ -268,12 +370,16 @@ pub fn list_local_directory(path_str: &str, show_hidden: bool) -> Result<Directo
             }
 
             let entry_path = entry.path();
-            let metadata = match entry.metadata() {
+            let is_symlink = entry
+                .file_type()
+                .map(|ft| ft.is_symlink())
+                .unwrap_or(false);
+            // Follow symlinks with fs::metadata so Google Drive shared folder shortcuts open as directories
+            let metadata = match fs::metadata(&entry_path).or_else(|_| entry.metadata()) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
 
-            let is_symlink = metadata.file_type().is_symlink();
             let is_dir = metadata.is_dir();
             let is_archive = !is_dir && is_archive_file(&entry_path);
             let size = if is_dir { 0 } else { metadata.len() };

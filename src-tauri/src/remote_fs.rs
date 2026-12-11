@@ -1,15 +1,17 @@
 use crate::local_fs::make_unique_duplicate_name;
 use crate::models::{DirectoryListing, FileEntry, SiteConfig};
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use suppaftp::list::ListParser;
 use suppaftp::native_tls::TlsConnector;
 use suppaftp::types::FileType;
 use suppaftp::{NativeTlsConnector, NativeTlsFtpStream};
+use walkdir::WalkDir;
 
 pub struct RemoteManager {
     pub sftp_sessions: Mutex<HashMap<String, SiteConfig>>,
@@ -549,15 +551,77 @@ pub fn upload_sftp_file(site: &SiteConfig, remote_path: &str, data: &[u8]) -> Re
 }
 
 pub fn delete_sftp_file(site: &SiteConfig, remote_path: &str) -> Result<(), String> {
+    delete_sftp_items_recursive(site, &[remote_path.to_string()])
+}
+
+pub fn delete_sftp_items_recursive(site: &SiteConfig, remote_paths: &[String]) -> Result<(), String> {
+    if remote_paths.is_empty() {
+        return Ok(());
+    }
     let sess = create_ssh_session(site)?;
+    sess.set_timeout(30_000);
     let sftp = sess.sftp().map_err(|e| e.to_string())?;
-    let path = Path::new(remote_path);
-    if let Ok(stat) = sftp.stat(path) {
-        if stat.is_dir() {
-            sftp.rmdir(path).map_err(|e| e.to_string())?;
-        } else {
-            sftp.unlink(path).map_err(|e| e.to_string())?;
+
+    fn remove_sftp_recursive(sftp: &ssh2::Sftp, path: &Path, depth: usize) -> Result<(), String> {
+        if depth > 24 {
+            return Err("Profondità massima cartelle SFTP superata durante l'eliminazione".to_string());
         }
+        let stat = match sftp.lstat(path) {
+            Ok(s) => s,
+            Err(_) => sftp
+                .stat(path)
+                .map_err(|e| format!("Elemento SFTP '{}' non trovato: {}", path.display(), e))?,
+        };
+
+        if stat.is_dir() && !stat.file_type().is_symlink() {
+            let entries = sftp
+                .readdir(path)
+                .map_err(|e| format!("Impossibile leggere la cartella SFTP '{}': {}", path.display(), e))?;
+            for (child_path, child_stat) in entries {
+                let fname = child_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if fname.is_empty() || fname == "." || fname == ".." {
+                    continue;
+                }
+                if child_stat.is_dir() && !child_stat.file_type().is_symlink() {
+                    remove_sftp_recursive(sftp, &child_path, depth + 1)?;
+                } else {
+                    sftp.unlink(&child_path).map_err(|e| {
+                        format!(
+                            "Impossibile eliminare il file SFTP '{}': {}",
+                            child_path.display(),
+                            e
+                        )
+                    })?;
+                }
+            }
+            sftp.rmdir(path).map_err(|e| {
+                format!(
+                    "Impossibile eliminare la cartella SFTP '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+        } else {
+            sftp.unlink(path).map_err(|e| {
+                format!(
+                    "Impossibile eliminare il file SFTP '{}': {}",
+                    path.display(),
+                    e
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    for rp in remote_paths {
+        let trimmed = rp.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            return Err("Impossibile eliminare la directory radice '/'".to_string());
+        }
+        remove_sftp_recursive(&sftp, Path::new(trimmed), 0)?;
     }
     Ok(())
 }
@@ -892,26 +956,15 @@ pub fn upload_ftp_file(site: &SiteConfig, remote_path: &str, data: &[u8]) -> Res
 }
 
 pub fn delete_ftp_file(site: &SiteConfig, remote_path: &str) -> Result<(), String> {
-    let mut ftp = create_ftp_session(site)?;
-    let clean_path = remote_path.trim_start_matches('/');
-    if let Err(e1) = ftp.rm(remote_path).or_else(|_| ftp.rm(clean_path)) {
-        if let Err(e2) = ftp.rmdir(remote_path).or_else(|_| ftp.rmdir(clean_path)) {
-            let _ = ftp.quit();
-            return Err(format!("Eliminazione FTP fallita per '{}': {} ({})", remote_path, e1, e2));
-        }
-    }
-    let _ = ftp.quit();
-    Ok(())
+    delete_ftp_items_recursive(site, &[remote_path.to_string()])
 }
 
 pub fn create_ftp_directory(site: &SiteConfig, remote_path: &str) -> Result<(), String> {
     let mut ftp = create_ftp_session(site)?;
-    let clean_path = remote_path.trim_start_matches('/');
-    ftp.mkdir(remote_path)
-        .or_else(|_| ftp.mkdir(clean_path))
-        .map_err(|e| format!("Creazione cartella FTP fallita '{}': {}", remote_path, e))?;
+    let base_pwd = ftp.pwd().unwrap_or_else(|_| "/".to_string());
+    let res = ftp_mkdir_abs(&mut ftp, &base_pwd, remote_path);
     let _ = ftp.quit();
-    Ok(())
+    res
 }
 
 pub fn calculate_sftp_item_size(site: &SiteConfig, remote_path: &str) -> Result<u64, String> {
@@ -1297,10 +1350,238 @@ fn ftp_cd_abs(ftp: &mut NativeTlsFtpStream, base_pwd: &str, remote_dir: &str) ->
 }
 
 fn ftp_mkdir_abs(ftp: &mut NativeTlsFtpStream, base_pwd: &str, remote_dir: &str) -> Result<(), String> {
+    if let Ok((parent_dir, dir_name)) = split_remote_parent_and_name(remote_dir) {
+        if ftp_cd_abs(ftp, base_pwd, &parent_dir).is_ok() && ftp.mkdir(&dir_name).is_ok() {
+            return Ok(());
+        }
+    }
     let _ = ftp_cd_abs(ftp, base_pwd, "/");
     ftp.mkdir(remote_dir)
         .or_else(|_| ftp.mkdir(remote_dir.trim_start_matches('/')))
         .map_err(|e| format!("Impossibile creare la cartella FTP '{}': {}", remote_dir, e))
+}
+
+fn ftp_ensure_dir_abs(ftp: &mut NativeTlsFtpStream, base_pwd: &str, remote_dir: &str) -> Result<(), String> {
+    let trimmed = remote_dir.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok(());
+    }
+    if ftp_cd_abs(ftp, base_pwd, trimmed).is_ok() {
+        return Ok(());
+    }
+    if let Ok((parent_dir, _)) = split_remote_parent_and_name(trimmed) {
+        if parent_dir != "/" && !parent_dir.is_empty() && parent_dir != trimmed {
+            let _ = ftp_ensure_dir_abs(ftp, base_pwd, &parent_dir);
+        }
+    }
+    match ftp_mkdir_abs(ftp, base_pwd, trimmed) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if ftp_cd_abs(ftp, base_pwd, trimmed).is_ok() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Lists all entries inside `dir_path` for recursive deletion, including hidden dotfiles and symlinks.
+/// Returns `Vec<(name, is_real_directory)>` (symlinks have `is_real_directory = false` so they are removed with `DELE`).
+fn ftp_list_dir_all_for_delete(
+    ftp: &mut NativeTlsFtpStream,
+    base_pwd: &str,
+    dir_path: &str,
+    force_list_a: bool,
+) -> Result<Vec<(String, bool)>, String> {
+    ftp_cd_abs(ftp, base_pwd, dir_path)?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if !force_list_a {
+        if let Ok(mlsd_lines) = ftp.mlsd(None) {
+            for raw in mlsd_lines {
+                let line = raw.trim_end_matches(&['\r', '\n'][..]);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(f) = ListParser::parse_mlsd(line) {
+                    let name = f.name().to_string();
+                    if name == "." || name == ".." || name.is_empty() {
+                        continue;
+                    }
+                    let is_dir = f.is_directory() && !f.is_symlink();
+                    if seen.insert(name.clone()) {
+                        out.push((name, is_dir));
+                    }
+                } else if let Some(sep_idx) = line.find("; ") {
+                    let facts = &line[..sep_idx];
+                    let facts_lower = facts.to_lowercase();
+                    let name = line[sep_idx + 2..].to_string();
+                    if name == "."
+                        || name == ".."
+                        || name.is_empty()
+                        || facts_lower.contains("type=cdir")
+                        || facts_lower.contains("type=pdir")
+                    {
+                        continue;
+                    }
+                    let is_symlink = facts_lower.contains("slink") || facts_lower.contains("symlink");
+                    let is_dir = facts_lower.contains("type=dir") && !is_symlink;
+                    if seen.insert(name.clone()) {
+                        out.push((name, is_dir));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
+
+    let list_lines = ftp
+        .list(Some("-a"))
+        .or_else(|_| ftp.list(None))
+        .map_err(|e| format!("Lettura cartella FTP '{}' fallita: {}", dir_path, e))?;
+
+    for raw in list_lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.to_lowercase().starts_with("total ") {
+            continue;
+        }
+        if let Ok(f) = suppaftp::list::File::try_from(trimmed) {
+            let name = f.name().to_string();
+            if name == "." || name == ".." || name.is_empty() {
+                continue;
+            }
+            let is_dir = f.is_directory() && !f.is_symlink();
+            if seen.insert(name.clone()) {
+                out.push((name, is_dir));
+            }
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let is_symlink = trimmed.starts_with('l');
+        let is_dir = (trimmed.starts_with('d') || trimmed.contains("<DIR>")) && !is_symlink;
+        let mut fname = if parts.len() >= 9
+            && (trimmed.starts_with('-') || trimmed.starts_with('d') || trimmed.starts_with('l'))
+        {
+            parts[8..].join(" ")
+        } else if parts.len() >= 4 && trimmed.contains("<DIR>") {
+            parts[3..].join(" ")
+        } else {
+            parts.last().unwrap_or(&"").to_string()
+        };
+        if is_symlink {
+            if let Some((link_name, _)) = fname.split_once(" -> ") {
+                fname = link_name.to_string();
+            }
+        }
+        if fname == "." || fname == ".." || fname.is_empty() {
+            continue;
+        }
+        if seen.insert(fname.clone()) {
+            out.push((fname, is_dir));
+        }
+    }
+
+    Ok(out)
+}
+
+fn ftp_rm_single_file(
+    ftp: &mut NativeTlsFtpStream,
+    base_pwd: &str,
+    parent_dir: &str,
+    file_name: &str,
+    full_path: &str,
+) -> Result<(), String> {
+    if ftp_cd_abs(ftp, base_pwd, parent_dir).is_ok() && ftp.rm(file_name).is_ok() {
+        return Ok(());
+    }
+    let _ = ftp_cd_abs(ftp, base_pwd, "/");
+    ftp.rm(full_path)
+        .or_else(|_| ftp.rm(full_path.trim_start_matches('/')))
+        .map_err(|e| format!("Impossibile eliminare il file FTP '{}': {}", full_path, e))
+}
+
+fn ftp_rmdir_single_empty_dir(
+    ftp: &mut NativeTlsFtpStream,
+    base_pwd: &str,
+    parent_dir: &str,
+    dir_name: &str,
+    full_path: &str,
+) -> Result<(), String> {
+    // Always CWD out of the directory being deleted back to its parent first!
+    if ftp_cd_abs(ftp, base_pwd, parent_dir).is_ok() && ftp.rmdir(dir_name).is_ok() {
+        return Ok(());
+    }
+    let _ = ftp_cd_abs(ftp, base_pwd, "/");
+    ftp.rmdir(full_path)
+        .or_else(|_| ftp.rmdir(full_path.trim_start_matches('/')))
+        .map_err(|e| format!("Impossibile eliminare la cartella FTP '{}': {}", full_path, e))
+}
+
+pub fn delete_ftp_items_recursive(site: &SiteConfig, remote_paths: &[String]) -> Result<(), String> {
+    if remote_paths.is_empty() {
+        return Ok(());
+    }
+    let mut ftp = create_ftp_session(site)?;
+    let base_pwd = ftp.pwd().unwrap_or_else(|_| "/".to_string());
+
+    fn remove_ftp_recursive(
+        ftp: &mut NativeTlsFtpStream,
+        base_pwd: &str,
+        target_path: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 20 {
+            return Err("Profondità massima sottodirectory FTP superata durante l'eliminazione".to_string());
+        }
+        let trimmed = target_path.trim_end_matches('/');
+        let (parent_dir, item_name) = split_remote_parent_and_name(trimmed)?;
+
+        // 1. Try deleting as a file/symlink first (DELE never deletes a directory)
+        if ftp_rm_single_file(ftp, base_pwd, &parent_dir, &item_name, trimmed).is_ok() {
+            return Ok(());
+        }
+
+        // 2. Otherwise it is a directory (or empty dir). Try entering it to delete all children recursively.
+        if ftp_cd_abs(ftp, base_pwd, trimmed).is_ok() {
+            for force_list_a in [false, true] {
+                let children = match ftp_list_dir_all_for_delete(ftp, base_pwd, trimmed, force_list_a) {
+                    Ok(c) => c,
+                    Err(_) => Vec::new(),
+                };
+                for (child_name, child_is_dir) in children {
+                    let child_full = join_remote_path(trimmed, &child_name);
+                    if child_is_dir {
+                        remove_ftp_recursive(ftp, base_pwd, &child_full, depth + 1)?;
+                    } else {
+                        ftp_rm_single_file(ftp, base_pwd, trimmed, &child_name, &child_full)?;
+                    }
+                }
+                // Now step OUT to parent_dir and attempt RMD
+                if ftp_rmdir_single_empty_dir(ftp, base_pwd, &parent_dir, &item_name, trimmed).is_ok() {
+                    return Ok(());
+                }
+            }
+            return ftp_rmdir_single_empty_dir(ftp, base_pwd, &parent_dir, &item_name, trimmed);
+        }
+
+        // 3. Fallback if CWD into target_path wasn't allowed
+        ftp_rmdir_single_empty_dir(ftp, base_pwd, &parent_dir, &item_name, trimmed)
+    }
+
+    for rp in remote_paths {
+        if let Err(e) = remove_ftp_recursive(&mut ftp, &base_pwd, rp, 0) {
+            let _ = ftp.quit();
+            return Err(e);
+        }
+    }
+
+    let _ = ftp.quit();
+    Ok(())
 }
 
 fn ftp_list_dir_meta(
@@ -1612,6 +1893,726 @@ where
 
     let _ = ftp.quit();
     Ok(created_names)
+}
+
+struct FtpProgressReader<'a, R: Read, F: FnMut(u64)> {
+    inner: R,
+    on_chunk: &'a mut F,
+}
+
+impl<'a, R: Read, F: FnMut(u64)> Read for FtpProgressReader<'a, R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            (self.on_chunk)(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+fn build_local_upload_plan(
+    local_sources: &[PathBuf],
+    remote_dest_dir: &str,
+) -> Result<(Vec<String>, Vec<(PathBuf, String, String, u64, u32)>), String> {
+    let mut dirs_to_ensure: Vec<String> = Vec::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    // (local_file_path, remote_file_path, display_name, file_size, unix_mode)
+    let mut files_to_upload: Vec<(PathBuf, String, String, u64, u32)> = Vec::new();
+
+    let clean_dest = if remote_dest_dir.trim().is_empty() {
+        "/".to_string()
+    } else {
+        remote_dest_dir.trim_end_matches('/').to_string()
+    };
+    let clean_dest = if clean_dest.is_empty() {
+        "/".to_string()
+    } else {
+        clean_dest
+    };
+
+    if clean_dest != "/" && seen_dirs.insert(clean_dest.clone()) {
+        dirs_to_ensure.push(clean_dest.clone());
+    }
+
+    for src in local_sources {
+        if !src.exists() && fs::symlink_metadata(src).is_err() {
+            continue;
+        }
+        let src_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("Nome elemento locale non valido: '{}'", src.display()))?;
+        let remote_root = join_remote_path(&clean_dest, src_name);
+
+        if src.is_dir() {
+            if seen_dirs.insert(remote_root.clone()) {
+                dirs_to_ensure.push(remote_root.clone());
+            }
+            for entry in WalkDir::new(src).follow_links(false) {
+                let entry = entry.map_err(|e| {
+                    format!("Errore scansione cartella locale '{}': {}", src.display(), e)
+                })?;
+                let rel = entry
+                    .path()
+                    .strip_prefix(src)
+                    .map_err(|e| e.to_string())?;
+                if rel.as_os_str().is_empty() {
+                    continue;
+                }
+                let mut rem = remote_root.clone();
+                for comp in rel.components() {
+                    if let std::path::Component::Normal(c) = comp {
+                        rem = join_remote_path(&rem, &c.to_string_lossy());
+                    }
+                }
+                if entry.file_type().is_dir() {
+                    if seen_dirs.insert(rem.clone()) {
+                        dirs_to_ensure.push(rem);
+                    }
+                } else if entry.file_type().is_file() {
+                    let meta = entry.metadata().map_err(|e| e.to_string())?;
+                    #[cfg(unix)]
+                    let mode = {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.permissions().mode() & 0o777
+                    };
+                    #[cfg(not(unix))]
+                    let mode = 0o644u32;
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    files_to_upload.push((entry.path().to_path_buf(), rem, fname, meta.len(), mode));
+                }
+            }
+        } else if src.is_file() {
+            let meta = fs::metadata(src).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let mode = 0o644u32;
+            files_to_upload.push((
+                src.clone(),
+                remote_root,
+                src_name.to_string(),
+                meta.len(),
+                mode,
+            ));
+        }
+    }
+
+    Ok((dirs_to_ensure, files_to_upload))
+}
+
+pub fn upload_local_items_to_ftp_with_progress<F>(
+    site: &SiteConfig,
+    local_sources: &[PathBuf],
+    remote_dest_dir: &str,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, u64, usize, usize, bool),
+{
+    let (dirs_to_ensure, files_to_upload) = build_local_upload_plan(local_sources, remote_dest_dir)?;
+    let total_files = files_to_upload.len().max(local_sources.len().max(1));
+    let total_bytes: u64 = files_to_upload.iter().map(|f| f.3).sum();
+    let mut bytes_done = 0u64;
+    let mut files_done = 0usize;
+
+    let initial_label = files_to_upload
+        .first()
+        .map(|f| f.2.clone())
+        .or_else(|| {
+            local_sources
+                .first()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "ftp".to_string());
+    on_progress(&initial_label, 0, total_bytes, 0, total_files, true);
+
+    let mut ftp = create_ftp_session(site)?;
+    let base_pwd = ftp.pwd().unwrap_or_else(|_| "/".to_string());
+
+    for d in &dirs_to_ensure {
+        if let Err(e) = ftp_ensure_dir_abs(&mut ftp, &base_pwd, d) {
+            let _ = ftp.quit();
+            return Err(e);
+        }
+    }
+
+    for (local_path, remote_file_path, display_name, _sz, _mode) in &files_to_upload {
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes,
+            files_done,
+            total_files,
+            true,
+        );
+
+        let (parent_dir, file_name) = match split_remote_parent_and_name(remote_file_path) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = ftp.quit();
+                return Err(e);
+            }
+        };
+        if let Err(e) = ftp_cd_abs(&mut ftp, &base_pwd, &parent_dir) {
+            let _ = ftp.quit();
+            return Err(e);
+        }
+
+        let local_file = match File::open(local_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = ftp.quit();
+                return Err(format!(
+                    "Impossibile aprire il file locale '{}': {}",
+                    local_path.display(),
+                    e
+                ));
+            }
+        };
+
+        let disp = display_name.clone();
+        let f_done = files_done;
+        let mut on_chunk = |delta: u64| {
+            bytes_done = bytes_done.saturating_add(delta);
+            on_progress(
+                &disp,
+                bytes_done,
+                total_bytes.max(bytes_done),
+                f_done,
+                total_files,
+                false,
+            );
+        };
+
+        let mut progress_reader = FtpProgressReader {
+            inner: local_file,
+            on_chunk: &mut on_chunk,
+        };
+
+        if let Err(e) = ftp.put_file(&file_name, &mut progress_reader) {
+            let _ = ftp.quit();
+            return Err(format!("Upload FTP fallito per '{}': {}", remote_file_path, e));
+        }
+
+        files_done += 1;
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes.max(bytes_done),
+            files_done,
+            total_files,
+            true,
+        );
+    }
+
+    let _ = ftp.quit();
+    Ok(())
+}
+
+fn sftp_ensure_dir_abs(sftp: &ssh2::Sftp, remote_dir: &str) -> Result<(), String> {
+    let trimmed = remote_dir.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok(());
+    }
+    let p = Path::new(trimmed);
+    if let Ok(st) = sftp.stat(p) {
+        if st.is_dir() {
+            return Ok(());
+        }
+    }
+    if let Ok((parent_dir, _)) = split_remote_parent_and_name(trimmed) {
+        if parent_dir != "/" && !parent_dir.is_empty() && parent_dir != trimmed {
+            let _ = sftp_ensure_dir_abs(sftp, &parent_dir);
+        }
+    }
+    match sftp.mkdir(p, 0o755) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if sftp.stat(p).map(|s| s.is_dir()).unwrap_or(false) {
+                Ok(())
+            } else {
+                Err(format!("Impossibile creare la cartella SFTP '{}': {}", trimmed, e))
+            }
+        }
+    }
+}
+
+pub fn upload_local_items_to_sftp_with_progress<F>(
+    site: &SiteConfig,
+    local_sources: &[PathBuf],
+    remote_dest_dir: &str,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, u64, usize, usize, bool),
+{
+    let (dirs_to_ensure, files_to_upload) = build_local_upload_plan(local_sources, remote_dest_dir)?;
+    let total_files = files_to_upload.len().max(local_sources.len().max(1));
+    let total_bytes: u64 = files_to_upload.iter().map(|f| f.3).sum();
+    let mut bytes_done = 0u64;
+    let mut files_done = 0usize;
+
+    let initial_label = files_to_upload
+        .first()
+        .map(|f| f.2.clone())
+        .or_else(|| {
+            local_sources
+                .first()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "sftp".to_string());
+    on_progress(&initial_label, 0, total_bytes, 0, total_files, true);
+
+    let sess = create_ssh_session(site)?;
+    sess.set_timeout(30_000);
+    let sftp = sess.sftp().map_err(|e| e.to_string())?;
+
+    for d in &dirs_to_ensure {
+        sftp_ensure_dir_abs(&sftp, d)?;
+    }
+
+    let mut buf = vec![0u8; 128 * 1024];
+    for (local_path, remote_file_path, display_name, _sz, mode) in &files_to_upload {
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes,
+            files_done,
+            total_files,
+            true,
+        );
+
+        let mut reader = File::open(local_path).map_err(|e| {
+            format!(
+                "Impossibile aprire il file locale '{}': {}",
+                local_path.display(),
+                e
+            )
+        })?;
+        let mut writer = sftp
+            .open_mode(
+                Path::new(remote_file_path),
+                ssh2::OpenFlags::CREATE | ssh2::OpenFlags::TRUNCATE | ssh2::OpenFlags::WRITE,
+                if *mode > 0 { *mode as i32 } else { 0o644 },
+                ssh2::OpenType::File,
+            )
+            .map_err(|e| format!("Impossibile creare il file SFTP '{}': {}", remote_file_path, e))?;
+
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Errore lettura locale '{}': {}", local_path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Errore scrittura SFTP '{}': {}", remote_file_path, e))?;
+            bytes_done = bytes_done.saturating_add(n as u64);
+            on_progress(
+                display_name,
+                bytes_done,
+                total_bytes.max(bytes_done),
+                files_done,
+                total_files,
+                false,
+            );
+        }
+        writer.flush().ok();
+        files_done += 1;
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes.max(bytes_done),
+            files_done,
+            total_files,
+            true,
+        );
+    }
+
+    Ok(())
+}
+
+pub fn download_ftp_items_to_local_with_progress<F>(
+    site: &SiteConfig,
+    remote_sources: &[String],
+    local_dest_dir: &Path,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, u64, usize, usize, bool),
+{
+    if remote_sources.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(local_dest_dir).map_err(|e| e.to_string())?;
+
+    let mut ftp = create_ftp_session(site)?;
+    let base_pwd = ftp.pwd().unwrap_or_else(|_| "/".to_string());
+
+    let mut local_dirs_to_create: Vec<PathBuf> = Vec::new();
+    // (remote_file_path, local_file_path, display_name, est_size)
+    let mut files_to_download: Vec<(String, PathBuf, String, u64)> = Vec::new();
+
+    fn collect_ftp_download_tree(
+        ftp: &mut NativeTlsFtpStream,
+        base_pwd: &str,
+        remote_dir: &str,
+        local_dir: &Path,
+        depth: usize,
+        dirs_out: &mut Vec<PathBuf>,
+        files_out: &mut Vec<(String, PathBuf, String, u64)>,
+    ) -> Result<(), String> {
+        if depth > 18 {
+            return Err("Profondità massima cartelle FTP superata durante il download".to_string());
+        }
+        dirs_out.push(local_dir.to_path_buf());
+        let children = ftp_list_dir_meta(ftp, base_pwd, remote_dir)?;
+        let mut subdirs = Vec::new();
+        for (fname, is_dir, sz) in children {
+            let child_rem = join_remote_path(remote_dir, &fname);
+            let child_loc = local_dir.join(&fname);
+            if is_dir {
+                subdirs.push((child_rem, child_loc));
+            } else {
+                files_out.push((child_rem, child_loc, fname, sz));
+            }
+        }
+        for (c_rem, c_loc) in subdirs {
+            collect_ftp_download_tree(ftp, base_pwd, &c_rem, &c_loc, depth + 1, dirs_out, files_out)?;
+        }
+        Ok(())
+    }
+
+    for src_raw in remote_sources {
+        let trimmed = src_raw.trim_end_matches('/');
+        let (parent_dir, src_name) = match split_remote_parent_and_name(trimmed) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = ftp.quit();
+                return Err(e);
+            }
+        };
+        let local_target = local_dest_dir.join(&src_name);
+
+        let is_dir = ftp_cd_abs(&mut ftp, &base_pwd, trimmed).is_ok();
+        if is_dir {
+            if let Err(e) = collect_ftp_download_tree(
+                &mut ftp,
+                &base_pwd,
+                trimmed,
+                &local_target,
+                0,
+                &mut local_dirs_to_create,
+                &mut files_to_download,
+            ) {
+                let _ = ftp.quit();
+                return Err(e);
+            }
+        } else {
+            let _ = ftp_cd_abs(&mut ftp, &base_pwd, &parent_dir);
+            let est_size = ftp.size(&src_name).unwrap_or(0) as u64;
+            files_to_download.push((trimmed.to_string(), local_target, src_name, est_size));
+        }
+    }
+
+    for d in &local_dirs_to_create {
+        if let Err(e) = fs::create_dir_all(d) {
+            let _ = ftp.quit();
+            return Err(format!(
+                "Impossibile creare la cartella locale '{}': {}",
+                d.display(),
+                e
+            ));
+        }
+    }
+
+    let total_files = files_to_download.len().max(remote_sources.len().max(1));
+    let total_bytes: u64 = files_to_download.iter().map(|f| f.3).sum();
+    let mut bytes_done = 0u64;
+    let mut files_done = 0usize;
+
+    let initial_label = files_to_download
+        .first()
+        .map(|f| f.2.clone())
+        .unwrap_or_else(|| "ftp".to_string());
+    on_progress(&initial_label, 0, total_bytes, 0, total_files, true);
+
+    for (rem_file, loc_file, display_name, _est_sz) in &files_to_download {
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes.max(bytes_done),
+            files_done,
+            total_files,
+            true,
+        );
+
+        if let Some(parent) = loc_file.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                let _ = ftp.quit();
+                return Err(e.to_string());
+            }
+        }
+
+        let (src_parent, src_fname) = match split_remote_parent_and_name(rem_file) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = ftp.quit();
+                return Err(e);
+            }
+        };
+        if let Err(e) = ftp_cd_abs(&mut ftp, &base_pwd, &src_parent) {
+            let _ = ftp.quit();
+            return Err(e);
+        }
+        let cursor = match ftp.retr_as_buffer(&src_fname) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = ftp.quit();
+                return Err(format!("Download FTP fallito per '{}': {}", rem_file, e));
+            }
+        };
+        let data = cursor.into_inner();
+        let dl_len = data.len() as u64;
+        if let Err(e) = fs::write(loc_file, &data) {
+            let _ = ftp.quit();
+            return Err(format!(
+                "Impossibile scrivere il file locale '{}': {}",
+                loc_file.display(),
+                e
+            ));
+        }
+
+        bytes_done = bytes_done.saturating_add(dl_len);
+        files_done += 1;
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes.max(bytes_done),
+            files_done,
+            total_files,
+            true,
+        );
+    }
+
+    let _ = ftp.quit();
+    Ok(())
+}
+
+pub fn download_sftp_items_to_local_with_progress<F>(
+    site: &SiteConfig,
+    remote_sources: &[String],
+    local_dest_dir: &Path,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, u64, usize, usize, bool),
+{
+    if remote_sources.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(local_dest_dir).map_err(|e| e.to_string())?;
+
+    let sess = create_ssh_session(site)?;
+    sess.set_timeout(30_000);
+    let sftp = sess.sftp().map_err(|e| e.to_string())?;
+
+    let mut local_dirs_to_create: Vec<PathBuf> = Vec::new();
+    // (remote_file_path, local_file_path, display_name, size, mode)
+    let mut files_to_download: Vec<(String, PathBuf, String, u64, u32)> = Vec::new();
+
+    fn collect_sftp_download_tree(
+        sftp: &ssh2::Sftp,
+        remote_dir: &str,
+        local_dir: &Path,
+        depth: usize,
+        dirs_out: &mut Vec<PathBuf>,
+        files_out: &mut Vec<(String, PathBuf, String, u64, u32)>,
+    ) -> Result<(), String> {
+        if depth > 20 {
+            return Err("Profondità massima cartelle SFTP superata durante il download".to_string());
+        }
+        dirs_out.push(local_dir.to_path_buf());
+        let entries = sftp
+            .readdir(Path::new(remote_dir))
+            .map_err(|e| format!("Impossibile leggere la cartella SFTP '{}': {}", remote_dir, e))?;
+        for (child_path, stat) in entries {
+            let fname = child_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if fname.is_empty() || fname == "." || fname == ".." {
+                continue;
+            }
+            let child_rem = join_remote_path(remote_dir, &fname);
+            let child_loc = local_dir.join(&fname);
+            if stat.is_dir() && !stat.file_type().is_symlink() {
+                collect_sftp_download_tree(sftp, &child_rem, &child_loc, depth + 1, dirs_out, files_out)?;
+            } else if !stat.file_type().is_symlink() {
+                let sz = stat.size.unwrap_or(0);
+                let mode = stat.perm.unwrap_or(0o644) & 0o777;
+                files_out.push((child_rem, child_loc, fname, sz, mode));
+            }
+        }
+        Ok(())
+    }
+
+    for src_raw in remote_sources {
+        let trimmed = src_raw.trim_end_matches('/');
+        let (_, src_name) = split_remote_parent_and_name(trimmed)?;
+        let local_target = local_dest_dir.join(&src_name);
+
+        let stat = sftp
+            .stat(Path::new(trimmed))
+            .map_err(|e| format!("Elemento SFTP '{}' non trovato: {}", trimmed, e))?;
+        if stat.is_dir() {
+            collect_sftp_download_tree(
+                &sftp,
+                trimmed,
+                &local_target,
+                0,
+                &mut local_dirs_to_create,
+                &mut files_to_download,
+            )?;
+        } else {
+            let sz = stat.size.unwrap_or(0);
+            let mode = stat.perm.unwrap_or(0o644) & 0o777;
+            files_to_download.push((trimmed.to_string(), local_target, src_name, sz, mode));
+        }
+    }
+
+    for d in &local_dirs_to_create {
+        fs::create_dir_all(d).map_err(|e| {
+            format!(
+                "Impossibile creare la cartella locale '{}': {}",
+                d.display(),
+                e
+            )
+        })?;
+    }
+
+    let total_files = files_to_download.len().max(remote_sources.len().max(1));
+    let total_bytes: u64 = files_to_download.iter().map(|f| f.3).sum();
+    let mut bytes_done = 0u64;
+    let mut files_done = 0usize;
+
+    let initial_label = files_to_download
+        .first()
+        .map(|f| f.2.clone())
+        .unwrap_or_else(|| "sftp".to_string());
+    on_progress(&initial_label, 0, total_bytes, 0, total_files, true);
+
+    let mut buf = vec![0u8; 128 * 1024];
+    for (rem_file, loc_file, display_name, _sz, mode) in &files_to_download {
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes.max(bytes_done),
+            files_done,
+            total_files,
+            true,
+        );
+
+        if let Some(parent) = loc_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+
+        let mut reader = sftp
+            .open(Path::new(rem_file))
+            .map_err(|e| format!("Impossibile aprire '{}' su SFTP: {}", rem_file, e))?;
+        let mut writer = File::create(loc_file).map_err(|e| {
+            format!(
+                "Impossibile creare il file locale '{}': {}",
+                loc_file.display(),
+                e
+            )
+        })?;
+
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Errore lettura SFTP '{}': {}", rem_file, e))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Errore scrittura locale '{}': {}", loc_file.display(), e))?;
+            bytes_done = bytes_done.saturating_add(n as u64);
+            on_progress(
+                display_name,
+                bytes_done,
+                total_bytes.max(bytes_done),
+                files_done,
+                total_files,
+                false,
+            );
+        }
+        writer.flush().ok();
+        #[cfg(unix)]
+        if *mode > 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(loc_file, fs::Permissions::from_mode(*mode));
+        }
+
+        files_done += 1;
+        on_progress(
+            display_name,
+            bytes_done,
+            total_bytes.max(bytes_done),
+            files_done,
+            total_files,
+            true,
+        );
+    }
+
+    Ok(())
+}
+
+pub fn rename_ftp_item(site: &SiteConfig, src_path: &str, dst_path: &str) -> Result<(), String> {
+    let mut ftp = create_ftp_session(site)?;
+    let base_pwd = ftp.pwd().unwrap_or_else(|_| "/".to_string());
+    let _ = ftp_cd_abs(&mut ftp, &base_pwd, "/");
+    let res = ftp
+        .rename(src_path, dst_path)
+        .or_else(|_| {
+            ftp.rename(
+                src_path.trim_start_matches('/'),
+                dst_path.trim_start_matches('/'),
+            )
+        })
+        .map_err(|e| {
+            format!(
+                "Impossibile spostare/rinominare '{}' in '{}' su FTP: {}",
+                src_path, dst_path, e
+            )
+        });
+    let _ = ftp.quit();
+    res
+}
+
+pub fn rename_sftp_item(site: &SiteConfig, src_path: &str, dst_path: &str) -> Result<(), String> {
+    let sess = create_ssh_session(site)?;
+    let sftp = sess.sftp().map_err(|e| e.to_string())?;
+    sftp.rename(
+        Path::new(src_path),
+        Path::new(dst_path),
+        Some(ssh2::RenameFlags::OVERWRITE),
+    )
+    .map_err(|e| {
+        format!(
+            "Impossibile spostare/rinominare '{}' in '{}' su SFTP: {}",
+            src_path, dst_path, e
+        )
+    })
 }
 
 #[cfg(test)]
